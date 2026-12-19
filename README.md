@@ -18,9 +18,8 @@ tools/blender_bake_vmd.py    Legacy Blender-side bake script (optional --bake-wi
 tools/preview/               OpenGL PMX/VMD preview renderer
 tools/i18n/                  Importer UI translation files
 tools/build_importer_exe.ps1 PyInstaller build script
-tools/build_ingame_import_data.py Generates the in-game importer's skeleton data
 tools/requirements_importer.txt Python dependencies
-tests/                       Baker tests and the in-game importer's parity tests
+tests/                       Baker tests and the motion JSON tests
 ```
 
 ## Requirements
@@ -146,26 +145,20 @@ Imported music is written to:
 
 The UI remembers Garry's Mod path, language choice, and recent inputs between sessions.
 
-## Importing Inside The Game
+## Playing Motions In The Game
 
-With [Model Hotloader](https://steamcommunity.com/sharedfiles/filedetails/?id=3810025467) and its [binary module](https://github.com/SheepyLord/Gmod-Model-Hotloader-with-Vulkan) (2.3.0 or later) installed, motions can be imported without leaving Garry's Mod. Model Hotloader's file access lets the addon read files you choose on your computer: Windows asks you to allow each one (in full screen the dialog opens behind the game; press Alt+Tab). It works in single player and on a server you host.
+The addon in `mmd_vmd_npc/` is the animation player the [RTX Remix package](https://github.com/SheepyLord/Gmod-Workshop-RTX-Remix) bundles (its `packages/character-motion-importer`), without the package's in-game VMD importer: import motions with the desktop importer above. It works without RTX and without Model Hotloader; what it does with either turns on only when that is installed. Stock Half-Life 2 characters dance too: a model without a Reference sequence (Alyx, Barney, Kleiner, Metrocops, Combine soldiers and the other HL2 NPCs) builds from its ragdoll sequence, its bind pose, and arms that hang nearly straight down (the citizens') are raised to the standard A-pose before the build.
 
-The tool's Motion tab then shows **Import Animation (VMD)...** above **Open Motion Manager** (the console command `mmdvmd_import` opens it too). Without file access it shows a short notice instead, with a **Resolve** button that explains why and links to both pages.
+The tool's options, besides the stage placement options above:
 
-The import window has the desktop importer's inputs: body motion VMD, music, camera VMD, audio offset, the motion metadata table, face/flex VMDs, **Disable foot IK** and **Unify ground height**. It bakes on the same bundled skeleton with a Lua port of the native baker (`cl_import_bake.lua`), a slice per frame so the game keeps running, and writes the same motion JSON to `data/mmd_vmd_npc/motions/`. The new motion is selected in the tool when the import finishes. Re-importing a motion that changed clears its built animations.
+- **Build & Playback tab.** **Keep expressions the motion does not animate** (off by default): a dance sets only the flexes its motion animates and gives them back when it stops. **Dancing NPCs collide with their ragdoll's body** (on by default): players, NPCs and props meet the dancer's limbs instead of its box. **Push strength of a dancing NPC's body (%)** (100 by default): each body part weighs what the same part of the ragdoll weighs, times this percentage. A dance that ends holds its last pose for three seconds before the reference pose; a looping dance never ends. A dance's music stops when its NPC dies or is removed.
+- **Camera tab.** **Hide yourself during camera motion** (on by default): while a dance's camera motion drives the view, your body, your weapon, what you wear, your shadow and your flashlight's light are left out of the shot, on your screen only.
+- **Lighting tab.** Uniform lighting keeps the dancer equally lit through close-ups and wide shots (Strength, Normal distance, Max boost), with aiming at the character, a colour temperature, a rim light and four presets. All off by default.
+- **Debug window.** A timeline across the window previews any frame. **Hide windows** hides the debug windows while debug mode stays on; the context menu key (C), your own key in the Advanced tab or `mmdvmd_debug_panels 1` brings them back.
+- **Multiplayer.** Only an admin may select, pose, build on or dance another player. A player who leaves takes their dances with them, and each player's built animations have a size budget.
+- Selecting, assigning or finishing a build asks the server only which motions are built for the selected character, so a click no longer stalls the game. The menus follow the screen's scale (`mmd_vmd_npc_menu_scale` on top) and ignore GUI Scaler's second scaling. The interface is in nine languages, Traditional Chinese included.
 
-Differences from the desktop importer:
-
-- Music must already be MP3, OGG or WAV. It is copied as it is to `data/mmd_vmd_npc/music/<motion id>.<ext>` (Lua can write only into `data/`). Use the desktop importer to convert other audio or a video.
-- There is no preview, no Garry's Mod folder field and no `.gma` export.
-
-The skeleton data the Lua baker uses is generated from the bundled model and the bone/flex maps. After changing any of them, regenerate it:
-
-```powershell
-python tools/build_ingame_import_data.py
-```
-
-`tests/test_ingame_importer.py` runs the Lua importer under LuaJIT through [lupa](https://pypi.org/project/lupa/) (`python -m pip install lupa`) and compares its output with the Python importer's. It also fails while the generated data is stale.
+**Expressions.** The importer keeps every named morph of a VMD, mapped or not, and merge face VMDs by MMD name, so two morphs whose GMod names coincide stay apart. A flex track's `m` is the VMD's name read as MMD reads it (15 bytes of CP932, a cut character as `・`); its `g` uses the names Model Hotloader's PMX rigs give (`import_vmd.MOTION_FLEX_NAMES`, for example `eyes_blink_smile` for 笑い). The addon binds a track to the model's morph of the same MMD name first. With Model Hotloader, an expression the model lacks is matched by meaning, checked on the model's geometry (`data_static/mmd_vmd_npc/morph_semantics.json`); an ordinary Source model still finds its own names through `flex_mapping_table.json`'s alias groups. Motions built for an imported character stay built after it is resized, imported again or updated, because a character's models that share one skeleton share their builds.
 
 ## CLI Usage
 

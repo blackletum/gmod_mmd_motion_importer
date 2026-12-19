@@ -15,8 +15,15 @@ MMDVMDNPC.CVarOriginals = MMDVMDNPC.CVarOriginals or {}
 MMDVMDNPC.RPEBodySuppressionToken = MMDVMDNPC.RPEBodySuppressionToken or nil
 MMDVMDNPC.AudioOffsets = MMDVMDNPC.AudioOffsets or nil
 
-MMDVMDNPC.PendingBuildConfirm = MMDVMDNPC.PendingBuildConfirm or {}  
-MMDVMDNPC.PendingAutoPlay = MMDVMDNPC.PendingAutoPlay or {}          
+MMDVMDNPC.PendingBuildConfirm = MMDVMDNPC.PendingBuildConfirm or {}
+MMDVMDNPC.PendingAutoPlay = MMDVMDNPC.PendingAutoPlay or {}
+
+-- The model whose name a model's builds take, and the models sharing it (sv_skeletons.lua, ADR 0259):
+-- a Model Hotloader character's carriers share their builds. Without that file, each model its own.
+MMDVMDNPC.BuildModelKey = MMDVMDNPC.BuildModelKey or function(modelPath) return tostring(modelPath or "") end
+MMDVMDNPC.SameBuildModel = MMDVMDNPC.SameBuildModel or function(a, b) return tostring(a or "") == tostring(b or "") end
+MMDVMDNPC.BuildModelMembers = MMDVMDNPC.BuildModelMembers or function(key) return { tostring(key or "") } end
+MMDVMDNPC.NoteBuildModel = MMDVMDNPC.NoteBuildModel or function() return false end
 
 local ZERO_VECTOR = Vector(0, 0, 0)
 local ZERO_ANGLE = Angle(0, 0, 0)
@@ -33,6 +40,26 @@ local BUILD_STALL_SECONDS = 8
 local BUILD_MAX_RETRIES = 3
 local BUILD_FRAMES_PER_BATCH = 64
 
+-- R19 (the pre-release review): who may act on whom, the other add-ons' cvars and
+-- the build budgets. One table, because this file's main chunk is near Lua's
+-- 200-local limit (the build helpers below live in do-blocks for the same reason).
+local guard = {
+    -- The frames limit above does not bound bytes (review L-09, M8): a build also
+    -- stops past this much built-cache JSON (a 6,300-frame dance on 58 bones is
+    -- about 22 MB; this allows dances of about half an hour at 30 fps).
+    MaxBuildJsonBytes = 128 * 1048576,
+    -- Builds waiting behind a player's running one, and the built files one player
+    -- may add while this map runs (admins, single player and a listen host are not
+    -- limited). Each file can be tens of MB.
+    MaxQueuedBuilds = 16,
+    MaxBuiltFilesPerPlayer = 32,
+    -- Decoded built animations kept in memory besides the ones playing, by the
+    -- size of their JSON (the decoded tables take about twice that).
+    BuiltCacheMaxBytes = 128 * 1048576,
+}
+-- A server owner (or a test) may lower these limits from Lua.
+MMDVMDNPC.Guard = guard
+
 -- Replace NaN/Inf coming off the wire with 0 so a malformed client cannot write
 -- non-finite numbers into the built-cache JSON (which util.JSONToTable then
 -- refuses to parse, permanently bricking the cache).
@@ -46,10 +73,13 @@ end
 
 -- BuiltCache holds the fully decoded per-frame tables of every built animation.
 -- Each entry can be tens of MB, and the JSON always stays on disk, so keep only
--- a bounded MRU set in memory. Entries referenced by an active playback are
--- never evicted (playback also holds its own reference, so eviction is safe —
--- a later playback just re-reads from disk).
+-- a bounded MRU set in memory: at most BUILT_CACHE_MAX_ENTRIES entries and, by
+-- the size of their JSON, guard.BuiltCacheMaxBytes (review M8: the count alone
+-- let 16 entries of tens of MB pile up). Entries referenced by an active
+-- playback are never evicted (playback also holds its own reference, so eviction
+-- is safe — a later playback just re-reads from disk).
 MMDVMDNPC.BuiltCacheOrder = MMDVMDNPC.BuiltCacheOrder or {}
+MMDVMDNPC.BuiltCacheBytes = MMDVMDNPC.BuiltCacheBytes or {}
 local BUILT_CACHE_MAX_ENTRIES = 16
 
 local function built_cache_path_in_use(path)
@@ -59,9 +89,11 @@ local function built_cache_path_in_use(path)
     return false
 end
 
-local function store_built_cache(path, built)
+-- bytes: the size of the entry's JSON (file.Size when the caller does not know it).
+local function store_built_cache(path, built, bytes)
     if not path or path == "" then return end
     MMDVMDNPC.BuiltCache[path] = built
+    MMDVMDNPC.BuiltCacheBytes[path] = tonumber(bytes) or math.max(0, file.Size(path, "DATA") or 0)
     -- Record the tiny header so clears/deletes can match this file without
     -- re-parsing its multi-MB body (the file is already on disk by here).
     if MMDVMDNPC.NoteBuiltHeader then MMDVMDNPC.NoteBuiltHeader(path, built) end
@@ -72,11 +104,23 @@ local function store_built_cache(path, built)
     end
     order[#order + 1] = path
 
+    local total = 0
+    for i = #order, 1, -1 do
+        -- Entries cleared elsewhere (a delete, a clear) leave the order here.
+        if MMDVMDNPC.BuiltCache[order[i]] == nil then
+            MMDVMDNPC.BuiltCacheBytes[order[i]] = nil
+            table.remove(order, i)
+        else
+            total = total + (MMDVMDNPC.BuiltCacheBytes[order[i]] or 0)
+        end
+    end
     local index = 1
-    while #order > BUILT_CACHE_MAX_ENTRIES and index <= #order do
+    while (#order > BUILT_CACHE_MAX_ENTRIES or total > guard.BuiltCacheMaxBytes) and index <= #order do
         local candidate = order[index]
         if candidate ~= path and not built_cache_path_in_use(candidate) then
+            total = total - (MMDVMDNPC.BuiltCacheBytes[candidate] or 0)
             MMDVMDNPC.BuiltCache[candidate] = nil
+            MMDVMDNPC.BuiltCacheBytes[candidate] = nil
             table.remove(order, index)
         else
             index = index + 1
@@ -195,8 +239,70 @@ local function deny_edit_permission(ply)
     end
 end
 
+-- Single player, a listen server's host (Sandbox makes both superadmin) and the
+-- server console count as admins.
+function guard.is_admin(ply)
+    if not IsValid(ply) then return true end
+    if game.SinglePlayer() then return true end
+    return ply.IsAdmin ~= nil and ply:IsAdmin() == true
+end
+
+-- A dance hides its player, pulls them out of a vehicle and locks their movement
+-- and buttons; the debug window writes lasting poses. A player may do that to
+-- themself, and to another player only as an admin (review H4, L-01). NPCs are
+-- left to the tool gun's CanTool (prop protection), as before.
+function guard.may_target(ply, ent)
+    if not (IsValid(ent) and ent.IsPlayer and ent:IsPlayer()) then return true end
+    return ent == ply or guard.is_admin(ply)
+end
+
+function guard.other_player_message()
+    return L("mmd_vmd_npc.status.other_player_admin_only", "only admins may select or dance another player; press R to select yourself")
+end
+
+-- The built files each player added while this map runs, by SteamID (a reconnect
+-- keeps the count). Admins are not counted.
+MMDVMDNPC.BuiltFilesBy = MMDVMDNPC.BuiltFilesBy or {}
+function guard.player_key(ply)
+    if not IsValid(ply) then return "console" end
+    local id = ply.SteamID64 and ply:SteamID64() or nil
+    return tostring(id or ("entity" .. tostring(ply:EntIndex())))
+end
+
+function guard.count_built_file(ply)
+    if guard.is_admin(ply) then return end
+    local key = guard.player_key(ply)
+    MMDVMDNPC.BuiltFilesBy[key] = (MMDVMDNPC.BuiltFilesBy[key] or 0) + 1
+end
+
+-- Why this player may not start (or queue) another build; nil when they may.
+-- queued: the builds already waiting behind their running one.
+function guard.build_refusal(ply, queued)
+    if guard.is_admin(ply) then return nil end
+    if (MMDVMDNPC.BuiltFilesBy[guard.player_key(ply)] or 0) >= guard.MaxBuiltFilesPerPlayer then
+        return string.format(L("mmd_vmd_npc.status.build_file_limit_fmt", "build limit reached: you have built %d animations on this map; ask an admin to build more"), guard.MaxBuiltFilesPerPlayer)
+    end
+    if queued and queued >= guard.MaxQueuedBuilds then
+        return string.format(L("mmd_vmd_npc.status.build_queue_limit_fmt", "%d builds are already waiting; let them finish first"), guard.MaxQueuedBuilds)
+    end
+    return nil
+end
+
 hook.Add("PlayerDisconnected", "MMDVMDNPCDebugTargetCleanup", function(ply)
     if cleanup_self_proxy_for_player then cleanup_self_proxy_for_player(ply) end
+    -- The leaver's NPC dances end with them (review L-05): looping, they would play
+    -- on for good, with their music and the other add-ons' cvars held off.
+    local owned = {}
+    for ent, state in pairs(MMDVMDNPC.Playbacks or {}) do
+        if state and (state.ply == ply or state.initiator == ply) and not state.selfProxy then
+            owned[#owned + 1] = ent
+        end
+    end
+    for _, ent in ipairs(owned) do
+        if MMDVMDNPC.StopPlayback then MMDVMDNPC.StopPlayback(ent, true) end
+    end
+    if MMDVMDNPC.FrozenByAddon then MMDVMDNPC.FrozenByAddon[ply] = nil end
+    if IsValid(ply) then timer.Remove("MMDVMDNPCDebug" .. ply:EntIndex()) end
     local debugTarget = MMDVMDNPC.DebugTargets[ply]
     if IsValid(debugTarget) and MMDVMDNPC.DebugFlexHolds then
         MMDVMDNPC.DebugFlexHolds[debugTarget] = nil
@@ -394,9 +500,90 @@ end
 -- stop->replay) — it would still read the suppressed "0" and pin the cvar off
 -- permanently. Instead the true original is remembered in CVarOriginals and only
 -- forgotten a frame after the last release, once the restore has actually run.
+-- The suppressed cvars outlive this Lua state: a map change or a quit during a
+-- dance never reached the release below, the next dance took the "0" left behind
+-- for the original, and the RPE and skirt add-ons stayed off (review M9). So each
+-- original is also kept in a small record in data/ while its cvar is off: ShutDown
+-- puts it back, and the next start finishes what ShutDown could not (a crash, or a
+-- console command that never ran). Our own "0" is never taken for an original, and
+-- a value someone else set meanwhile is kept (review L-04).
+MMDVMDNPC.CVarRestorePath = (MMDVMDNPC.SettingsRoot or "mmd_vmd_npc/settings") .. "/cvar_restore.json"
+MMDVMDNPC.CVarPending = MMDVMDNPC.CVarPending or {}
+do
+    -- Only these names are read back from data/, which other scripts can write:
+    -- the record never names what to run.
+    local restorable = { [RPE_BODY_CVAR] = true, [SKIRT_VRD_AUTO_APPLY_CVAR] = true }
+    for _, name in ipairs(PLAYBACK_SUPPRESSED_CVARS) do restorable[name] = true end
+
+    function guard.is_off(value)
+        return tonumber(value) == 0
+    end
+
+    function guard.read_cvar_records()
+        local raw = file.Read(MMDVMDNPC.CVarRestorePath, "DATA")
+        local records = raw and util.JSONToTable(raw) or nil
+        local out = {}
+        for name, original in pairs(istable(records) and records or {}) do
+            original = tostring(original)
+            if restorable[name] and #original <= 32 and tonumber(original) ~= nil then out[name] = original end
+        end
+        return out
+    end
+
+    local function write_records(records)
+        if next(records) == nil then
+            if file.Exists(MMDVMDNPC.CVarRestorePath, "DATA") then file.Delete(MMDVMDNPC.CVarRestorePath) end
+            return
+        end
+        file.CreateDir(MMDVMDNPC.DataRoot or "mmd_vmd_npc")
+        file.CreateDir(MMDVMDNPC.SettingsRoot or "mmd_vmd_npc/settings")
+        file.Write(MMDVMDNPC.CVarRestorePath, util.TableToJSON(records, false))
+    end
+
+    function guard.record_cvar(name, original)
+        if not restorable[name] or original == nil then return end
+        local records = guard.read_cvar_records()
+        if records[name] == tostring(original) then return end
+        records[name] = tostring(original)
+        write_records(records)
+    end
+
+    function guard.forget_cvar_record(name)
+        local records = guard.read_cvar_records()
+        if records[name] == nil then return end
+        records[name] = nil
+        write_records(records)
+    end
+
+    -- RunConsoleCommand applies at the end of the frame: until then the cvar still
+    -- shows its old value, and that "0" is ours although it does not show yet.
+    function guard.set_cvar_off(name)
+        MMDVMDNPC.CVarPending[name] = true
+        RunConsoleCommand(name, "0")
+        timer.Simple(0, function() MMDVMDNPC.CVarPending[name] = nil end)
+    end
+
+    -- Puts the original back while the cvar still holds our "0" (or our "0" has not
+    -- applied yet); a value an admin set in the meantime stays.
+    function guard.restore_cvar(name, original, now)
+        local cvar = optional_convar(name)
+        if not cvar or original == nil then return false end
+        if not MMDVMDNPC.CVarPending[name] and not guard.is_off(cvar:GetString()) then return false end
+        if now then
+            -- A cvar made by Lua takes the value at once (ShutDown may be too late
+            -- for a console command); the others throw here and get the command.
+            local ok = pcall(cvar.SetString, cvar, tostring(original))
+            if ok and cvar:GetString() == tostring(original) then return true end
+        end
+        RunConsoleCommand(name, tostring(original))
+        return true
+    end
+end
+
 local function forget_cvar_original(name)
     if not MMDVMDNPC.CVarSuppressions[name] then
         MMDVMDNPC.CVarOriginals[name] = nil
+        guard.forget_cvar_record(name)
     end
 end
 
@@ -408,11 +595,17 @@ local function begin_scoped_cvar_suppression(names)
             local state = MMDVMDNPC.CVarSuppressions[name]
             if not state then
                 if MMDVMDNPC.CVarOriginals[name] == nil then
-                    MMDVMDNPC.CVarOriginals[name] = cvar:GetString()
+                    local current = cvar:GetString()
+                    -- A "0" left behind by an earlier session is ours: its record
+                    -- holds the original.
+                    local recorded = guard.read_cvar_records()[name]
+                    if recorded ~= nil and guard.is_off(current) then current = recorded end
+                    MMDVMDNPC.CVarOriginals[name] = current
                 end
+                guard.record_cvar(name, MMDVMDNPC.CVarOriginals[name])
                 state = { count = 0 }
                 MMDVMDNPC.CVarSuppressions[name] = state
-                RunConsoleCommand(name, "0")
+                guard.set_cvar_off(name)
             end
             state.count = (state.count or 0) + 1
             token[#token + 1] = name
@@ -428,10 +621,7 @@ local function end_scoped_cvar_suppression(token)
             state.count = math.max(0, (state.count or 1) - 1)
             if state.count <= 0 then
                 MMDVMDNPC.CVarSuppressions[name] = nil
-                if optional_convar(name) then
-                    local original = MMDVMDNPC.CVarOriginals[name]
-                    RunConsoleCommand(name, tostring(original ~= nil and original or "0"))
-                end
+                guard.restore_cvar(name, MMDVMDNPC.CVarOriginals[name])
                 -- Forget next frame, once the restore has applied and unless a
                 -- re-acquire re-suppressed the cvar in the meantime.
                 timer.Simple(0, function() forget_cvar_original(name) end)
@@ -439,6 +629,29 @@ local function end_scoped_cvar_suppression(token)
         end
     end
 end
+
+-- A map change or a quit during a dance or a build: the originals go back now.
+-- The record stays until the next start has seen them back.
+hook.Add("ShutDown", "MMDVMDNPCRestoreCVars", function()
+    for name in pairs(MMDVMDNPC.CVarSuppressions or {}) do
+        guard.restore_cvar(name, MMDVMDNPC.CVarOriginals[name], true)
+    end
+end)
+
+-- The next start: what an earlier session left off (it crashed, or ShutDown's
+-- command never ran) goes back, then the record goes. The other add-ons have
+-- created their cvars by InitPostEntity.
+hook.Add("InitPostEntity", "MMDVMDNPCRestoreCVars", function()
+    for name, original in pairs(guard.read_cvar_records()) do
+        if not MMDVMDNPC.CVarSuppressions[name] then
+            local cvar = optional_convar(name)
+            if cvar and guard.is_off(cvar:GetString()) and not guard.is_off(original) then
+                RunConsoleCommand(name, original)
+            end
+            timer.Simple(0, function() forget_cvar_original(name) end)
+        end
+    end
+end)
 
 local function has_active_animation_playback()
     for ent, state in pairs(MMDVMDNPC.Playbacks or {}) do
@@ -783,11 +996,13 @@ local function invalidate_built_for_model(modelPath)
     -- multi-MB parse for unindexed files, so header-confirming the whole
     -- directory on a cold index would freeze the frame this click runs in.
     local removed = 0
-    local safeName = MMDVMDNPC.SafeModelName(modelPath)
+    -- An imported character's builds are under its build model, shared by its carriers (ADR 0259).
+    local buildModel = MMDVMDNPC.BuildModelKey(modelPath)
+    local safeName = MMDVMDNPC.SafeModelName(buildModel)
     for _, name in ipairs(file.Find(MMDVMDNPC.BuiltRoot .. "/*_" .. safeName .. "_*" .. MMDVMDNPC.CacheExtension, "DATA") or {}) do
         local path = MMDVMDNPC.BuiltRoot .. "/" .. name
         local header = MMDVMDNPC.BuiltHeader and MMDVMDNPC.BuiltHeader(path, MMDVMDNPC.BuiltCache[path]) or nil
-        if header and tostring(header.model or "") == modelPath then
+        if header and MMDVMDNPC.SameBuildModel(header.model, buildModel) then
             file.Delete(path)
             MMDVMDNPC.BuiltCache[path] = nil
             if MMDVMDNPC.ForgetBuiltHeader then MMDVMDNPC.ForgetBuiltHeader(path) end
@@ -797,10 +1012,13 @@ local function invalidate_built_for_model(modelPath)
 
     -- Clients keep their own built replicas (ClientBuiltCache) for the local
     -- interpolated poser; tell them theirs are stale too, or they would keep
-    -- replaying the pre-edit build under the same path key.
-    net.Start("mmdvmd_client_built_invalidate")
-        net.WriteString(modelPath)
-    net.Broadcast()
+    -- replaying the pre-edit build under the same path key. A replica names the
+    -- carrier it was built on: one message for each carrier sharing these builds.
+    for _, member in ipairs(MMDVMDNPC.BuildModelMembers(buildModel)) do
+        net.Start("mmdvmd_client_built_invalidate")
+            net.WriteString(member)
+        net.Broadcast()
+    end
     return removed
 end
 
@@ -997,14 +1215,12 @@ local function send_motion_details(ply, options)
 
     local function finish()
         -- The per-target "built" flag is resolved at send time so it reflects
-        -- the target as of the freshest data, not walk start.
+        -- the target as of the freshest data, not walk start: one listing of the
+        -- built folder for the target's model (it was a file test per motion).
         local ent = MMDVMDNPC.DebugTargets[ply]
-        local hasTarget = is_usable_actor(ent)
+        local built = is_usable_actor(ent) and MMDVMDNPC.BuiltMotionIDs(ent:GetModel() or "", options) or nil
         for _, entry in ipairs(entries) do
-            if hasTarget then
-                local path = MMDVMDNPC.BuiltPath(entry.meta.id, ent:GetModel() or "", options)
-                entry.built = path ~= nil and (MMDVMDNPC.BuiltCache[path] ~= nil or file.Exists(path, "DATA"))
-            end
+            entry.built = built ~= nil and built[tostring(entry.meta.id or "")] == true
         end
         send_motion_details_chunks(ply, entries)
     end
@@ -1014,11 +1230,12 @@ local function send_motion_details(ply, options)
         local parseBudget = MOTION_DETAILS_PARSES_PER_TICK
         while index <= #list do
             local id = list[index]
-            if not (MMDVMDNPC.HasMotionMetadataCached and MMDVMDNPC.HasMotionMetadataCached(id)) then
+            local meta = MMDVMDNPC.CachedMotionMetadata and MMDVMDNPC.CachedMotionMetadata(id) or nil
+            if not meta then
                 if parseBudget <= 0 then break end
                 parseBudget = parseBudget - 1
+                meta = MMDVMDNPC.MotionMetadata and MMDVMDNPC.MotionMetadata(id) or nil
             end
-            local meta = MMDVMDNPC.MotionMetadata and MMDVMDNPC.MotionMetadata(id) or nil
             if meta then
                 entries[#entries + 1] = { meta = meta, built = false }
             end
@@ -1142,6 +1359,11 @@ function MMDVMDNPC.SelectTargetForPlayer(ply, ent)
         send_target_status(ply, message)
         return false, message
     end
+    if not guard.may_target(ply, ent) then
+        local message = guard.other_player_message()
+        send_target_status(ply, message)
+        return false, message
+    end
     if not ai_disabled_enabled() then
         local ok, message = fail_ai_disabled_required(ply, false)
         send_target_status(ply, message)
@@ -1158,7 +1380,7 @@ function MMDVMDNPC.SelectTargetForPlayer(ply, ent)
 
     MMDVMDNPC.DebugTargets[ply] = ent
     if is_playable_npc(ent) and pose_selected_npc_reference then
-        pose_selected_npc_reference(ent)
+        pose_selected_npc_reference(ent, ply)
     end
     if update_rpe_body_suppression then update_rpe_body_suppression() end
     send_target_status(ply, LF("mmd_vmd_npc.status.selected_actor_fmt", actor_label(ent), tostring(ent:GetClass() or ent:Nick() or "")))
@@ -1377,14 +1599,308 @@ end
 clear_all_flex_weights = function(ent)
     if not is_usable_npc(ent) or not ent.GetFlexNum or not ent.SetFlexWeight then return end
 
-    for flexID = 0, (ent:GetFlexNum() or 0) - 1 do
-        ent:SetFlexWeight(flexID, 0)
+    for _, target in ipairs(MMDVMDNPC.ModelFlexList(ent)) do
+        MMDVMDNPC.SetModelFlexWeight(ent, target.id, 0)
     end
 end
 
+-- The user's request of 2026-11-14: options a player sets in the tool (USERINFO cvars, read here for the
+-- player who starts the dance). One table: this file's main chunk is at Lua's 200-local limit.
+local actor = {}
+MMDVMDNPC.Actor = actor
+
+-- "Keep expressions the motion does not animate" (mmd_vmd_npc_keep_flexes, off by default). Off: every
+-- flex is zeroed when an actor is selected or a dance starts, as before. On: a selection leaves the face
+-- alone, a dance sets only the flexes it drives and gives them back their earlier weights when it
+-- stops, and the debug window does the same with the flexes it previews.
+function actor.keep_flexes(ply)
+    return IsValid(ply) and ply.GetInfoNum ~= nil and (tonumber((ply:GetInfoNum("mmd_vmd_npc_keep_flexes", 0))) or 0) ~= 0
+end
+
+-- The model flexes a built animation drives: its flex columns ({id, name} each).
+function actor.driven_flexes(built)
+    local ids = {}
+    for _, meta in ipairs(istable(built) and built.flexes or {}) do
+        local id = tonumber(istable(meta) and meta.id or meta)
+        if id and id >= 0 then ids[#ids + 1] = id end
+    end
+    return ids
+end
+
+-- {[flexID] = weight} now, for the flexes listed.
+function actor.read_flexes(ent, ids)
+    local weights = {}
+    if not is_usable_npc(ent) then return weights end
+    for _, id in ipairs(ids or {}) do
+        weights[id] = tonumber(MMDVMDNPC.GetModelFlexWeight and MMDVMDNPC.GetModelFlexWeight(ent, id)) or 0
+    end
+    return weights
+end
+
+function actor.restore_flexes(ent, weights)
+    if not is_usable_npc(ent) or not istable(weights) then return end
+    for id, weight in pairs(weights) do MMDVMDNPC.SetModelFlexWeight(ent, id, weight) end
+end
+
+-- The face before the debug window first previewed a flex on an entity, per flex: the reference frame
+-- and the window's close put it back when the player keeps expressions.
+actor.debugFaces = setmetatable({}, { __mode = "k" })
+function actor.note_debug_face(ent, flexID)
+    local face = actor.debugFaces[ent]
+    if not face then
+        face = {}
+        actor.debugFaces[ent] = face
+    end
+    if face[flexID] == nil then
+        face[flexID] = tonumber(MMDVMDNPC.GetModelFlexWeight and MMDVMDNPC.GetModelFlexWeight(ent, flexID)) or 0
+    end
+end
+function actor.restore_debug_face(ent)
+    local face = actor.debugFaces[ent]
+    actor.debugFaces[ent] = nil
+    actor.restore_flexes(ent, face)
+end
+
+-- Zeroes every flex unless the player keeps expressions; then puts back what the debug window changed.
+function actor.reset_face(ent, ply)
+    if actor.keep_flexes(ply) then
+        actor.restore_debug_face(ent)
+    else
+        actor.debugFaces[ent] = nil
+        clear_all_flex_weights(ent)
+    end
+end
+
+-- "Dancing NPCs collide with their ragdoll's body" (mmd_vmd_npc_ragdoll_collision, on by default): while an
+-- NPC dances it collides through colliders shaped as the bodies of its model's ragdoll (an imported
+-- character's carrier has its 18 main ones), which follow the dance's bones every tick, instead of through
+-- its box. The box still answers traces (the tool gun, bullets) but no longer blocks or pushes players, NPCs
+-- and props. Each collider is a shadow its bone moves, so nothing it touches moves the dance, and the Model
+-- Hotloader's hair and clothing physics leaves them out (MMDHLSceneExcluded, read by its
+-- secondary_collision.lua). The engine's own bone followers need the model to list them (prop_dynamic's
+-- "bone_followers" key values), which character models do not: CreateBoneFollowers makes none for them.
+actor.MainBodies = 18
+-- A model with more ragdoll bodies than that (hair, skirts) keeps the ones on these bones.
+actor.MainBones = { "ValveBiped.Bip01_Pelvis", "ValveBiped.Bip01_Spine", "ValveBiped.Bip01_Spine1", "ValveBiped.Bip01_Spine2",
+    "ValveBiped.Bip01_Spine4", "ValveBiped.Bip01_Neck1", "ValveBiped.Bip01_Head1", "ValveBiped.Bip01_L_Clavicle",
+    "ValveBiped.Bip01_R_Clavicle", "ValveBiped.Bip01_L_UpperArm", "ValveBiped.Bip01_R_UpperArm", "ValveBiped.Bip01_L_Forearm",
+    "ValveBiped.Bip01_R_Forearm", "ValveBiped.Bip01_L_Hand", "ValveBiped.Bip01_R_Hand", "ValveBiped.Bip01_L_Thigh",
+    "ValveBiped.Bip01_R_Thigh", "ValveBiped.Bip01_L_Calf", "ValveBiped.Bip01_R_Calf", "ValveBiped.Bip01_L_Foot",
+    "ValveBiped.Bip01_R_Foot" }
+actor.ColliderClass = "mmd_vmd_npc_collider"
+
+-- One body: on the server only (never sent to a client), not saved or duplicated, not grabbed, only the
+-- Animation Player's tool acts on it; damage goes to its NPC.
+do
+    local ENT = { Type = "anim", Base = "base_anim", Spawnable = false, AdminOnly = true, DisableDuplicator = true,
+        DoNotDuplicate = true, PhysgunDisabled = true, m_tblToolsAllowed = { "mmd_vmd_npc" }, MMDVMDNPCCollider = true,
+        MMDHLSceneExcluded = true }
+    function ENT:Initialize() self:DrawShadow(false) end
+    function ENT:UpdateTransmitState() return TRANSMIT_NEVER end
+    function ENT:OnTakeDamage(info)
+        local owner = self:GetOwner()
+        if IsValid(owner) then owner:TakeDamageInfo(info) end
+    end
+    function ENT:GravGunPickupAllowed() return false end
+    function ENT:GravGunPunt() return false end
+    if scripted_ents and scripted_ents.Register then scripted_ents.Register(ENT, actor.ColliderClass) end
+end
+
+function actor.ragdoll_collision(ply)
+    if not IsValid(ply) or ply.GetInfoNum == nil then return true end
+    return (tonumber((ply:GetInfoNum("mmd_vmd_npc_ragdoll_collision", 1))) or 1) ~= 0
+end
+
+-- The user's request of 2026-11-16: how hard the bodies push what they touch (mmd_vmd_npc_ragdoll_push, percent of
+-- the weight of the character's own ragdoll, 100 by default, 0 to 500). Each body used to be a shadow the physics
+-- could not move (50,000 kg to the solver), so props in a limb's way were shoved off at its speed and more. Neither a
+-- lighter immovable body nor scaling a hit prop's speed afterwards helps (measured in the PoC: the controller keeps a
+-- body on its bone, and a slowed prop is overrun by the limb and launched harder). So each body is a shadow the
+-- physics may push back, weighing the same body of the model's ragdoll times this factor: what it hits gets a body's
+-- share of momentum, and a prop heavier than the body slows it. Bodies collide with neither each other nor the map
+-- (actor.should_collide), only with what is around the dancer. Players and NPCs are blocked by traces, the same at
+-- any value.
+actor.DefaultPush = 100
+actor.MaxPush = 5
+actor.DefaultBodyMass = 5
+function actor.push_strength(ply)
+    if not IsValid(ply) or ply.GetInfoNum == nil then return actor.DefaultPush / 100 end
+    local percent = tonumber((ply:GetInfoNum("mmd_vmd_npc_ragdoll_push", actor.DefaultPush))) or actor.DefaultPush
+    return math.Clamp(percent, 0, actor.MaxPush * 100) / 100
+end
+
+function actor.body_mass(shape, strength)
+    return math.Clamp((tonumber(shape and shape.mass) or actor.DefaultBodyMass) * strength, 0.1, 50000)
+end
+
+-- Makes a collider's physics its body: a shadow its bone drives that the physics may push back, without gravity.
+function actor.body_physics(collider, shape, strength)
+    collider:MakePhysicsObjectAShadow(true, true)
+    local phys = collider:GetPhysicsObject()
+    if IsValid(phys) then
+        phys:EnableGravity(false)
+        phys:SetMass(actor.body_mass(shape, strength))
+        phys:Wake()
+    end
+end
+
+-- Gives each body its weight for this strength.
+function actor.apply_push(record, strength)
+    record.strength = strength
+    for _, collider in ipairs(record.colliders or {}) do
+        local phys = IsValid(collider.ent) and collider.ent:GetPhysicsObject() or nil
+        if IsValid(phys) then phys:SetMass(actor.body_mass(collider.shape, strength)) end
+    end
+end
+
+-- Bodies that the physics may move would push each other apart at the joints and press against the floor: they
+-- collide with neither (nil leaves every other pair to the engine).
+function actor.should_collide(a, b)
+    local aBody, bBody = a.MMDVMDNPCCollider == true, b.MMDVMDNPCCollider == true
+    if not (aBody or bBody) then return nil end
+    if aBody and bBody then return false end
+    if (aBody and b:IsWorld()) or (bBody and a:IsWorld()) then return false end
+    return nil
+end
+hook.Add("ShouldCollide", "MMDVMDNPCBodies", function(a, b) return actor.should_collide(a, b) end)
+
+-- Per model: the bodies of its ragdoll as {bone = name, hulls = {convex point lists in the bone's space}},
+-- read once from a ragdoll that exists for an instant (a ragdoll's bodies sit on their bones). false: none.
+actor.Shapes = {}
+function actor.body_shapes(model)
+    local known = actor.Shapes[model]
+    if known ~= nil then return known or nil end
+    actor.Shapes[model] = false
+    if not util.IsValidRagdoll or not util.IsValidRagdoll(model) then return nil end
+    local ragdoll = ents.Create("prop_ragdoll")
+    if not IsValid(ragdoll) then return nil end
+    ragdoll:SetModel(model)
+    ragdoll:Spawn()
+    local shapes = {}
+    for i = 0, (ragdoll:GetPhysicsObjectCount() or 0) - 1 do
+        local phys = ragdoll:GetPhysicsObjectNum(i)
+        local bone = ragdoll:TranslatePhysBoneToBone(i)
+        local name = bone and bone >= 0 and ragdoll:GetBoneName(bone) or nil
+        if IsValid(phys) and name then
+            local hulls = {}
+            local mins, maxs = Vector(math.huge, math.huge, math.huge), Vector(-math.huge, -math.huge, -math.huge)
+            for _, convex in ipairs(phys:GetMeshConvexes() or {}) do
+                local points = {}
+                for _, vertex in ipairs(convex) do
+                    local p = vertex.pos
+                    points[#points + 1] = p
+                    mins.x, mins.y, mins.z = math.min(mins.x, p.x), math.min(mins.y, p.y), math.min(mins.z, p.z)
+                    maxs.x, maxs.y, maxs.z = math.max(maxs.x, p.x), math.max(maxs.y, p.y), math.max(maxs.z, p.z)
+                end
+                if #points >= 4 then hulls[#hulls + 1] = points end
+            end
+            if #hulls > 0 then shapes[#shapes + 1] = { bone = name, hulls = hulls, mins = mins, maxs = maxs, mass = phys:GetMass() } end
+        end
+    end
+    ragdoll:Remove()
+    if #shapes > actor.MainBodies then
+        local main, kept = {}, {}
+        for _, name in ipairs(actor.MainBones) do main[name] = true end
+        for _, shape in ipairs(shapes) do
+            if main[shape.bone] and #kept < actor.MainBodies then kept[#kept + 1] = shape end
+        end
+        shapes = kept
+    end
+    actor.Shapes[model] = #shapes > 0 and shapes or false
+    return actor.Shapes[model] or nil
+end
+
+function actor.start_collision(ent, ply)
+    if not is_playable_npc(ent) or not actor.ragdoll_collision(ply) then return nil end
+    local shapes = actor.body_shapes(ent:GetModel() or "")
+    if not shapes then return nil end
+    setup_bones_now(ent)
+    local colliders = {}
+    local strength = actor.push_strength(ply)
+    for _, shape in ipairs(shapes) do
+        local bone = ent:LookupBone(shape.bone)
+        local pos, ang
+        if bone and bone >= 0 then pos, ang = ent:GetBonePosition(bone) end
+        local collider = pos and ang and ents.Create(actor.ColliderClass) or nil
+        if IsValid(collider) then
+            collider:SetPos(pos)
+            collider:SetAngles(ang)
+            -- An entity does not collide with its owner: the colliders leave their NPC alone.
+            collider:SetOwner(ent)
+            collider:Spawn()
+            if collider:PhysicsInitMultiConvex(shape.hulls) then
+                collider:SetSolid(SOLID_VPHYSICS)
+                collider:SetMoveType(MOVETYPE_VPHYSICS)
+                -- Without a model the entity has no bounds and traces (players walking into it, the
+                -- tool gun, bullets) never test it: its shape's box, and its physics mesh for the test.
+                collider:SetCollisionBounds(shape.mins, shape.maxs)
+                collider:EnableCustomCollisions(true)
+                -- ShouldCollide (actor.should_collide) keeps it from the other bodies and the map.
+                collider:SetCustomCollisionCheck(true)
+                actor.body_physics(collider, shape, strength)
+                ent:DeleteOnRemove(collider)
+                colliders[#colliders + 1] = { ent = collider, bone = bone, shape = shape }
+            else
+                collider:Remove()
+            end
+        end
+    end
+    if #colliders == 0 then return nil end
+    local record = { colliders = colliders, group = ent:GetCollisionGroup(), ply = ply, strength = strength }
+    local phys = ent:GetPhysicsObject()
+    if IsValid(phys) then
+        record.hullCollides = phys:IsCollisionEnabled()
+        phys:EnableCollisions(false)
+    end
+    -- Debris collides with the world and is hit by traces, but not with players or NPCs.
+    ent:SetCollisionGroup(COLLISION_GROUP_DEBRIS)
+    return record
+end
+
+-- Each collider's shadow goes where its bone is after this tick's pose. The player's push strength is read again
+-- twice a second, so the slider acts on a dance already running.
+function actor.update_collision(ent, record)
+    if not record or not IsValid(ent) then return end
+    local now = CurTime()
+    if now >= (record.nextPushCheck or 0) then
+        record.nextPushCheck = now + 0.5
+        local strength = actor.push_strength(record.ply)
+        if strength ~= record.strength then actor.apply_push(record, strength) end
+    end
+    local interval = engine.TickInterval()
+    for _, collider in ipairs(record.colliders) do
+        local phys = IsValid(collider.ent) and collider.ent:GetPhysicsObject() or nil
+        if IsValid(phys) then
+            local pos, ang = ent:GetBonePosition(collider.bone)
+            if pos and ang then phys:UpdateShadow(pos, ang, interval) end
+        end
+    end
+end
+
+function actor.stop_collision(ent, record)
+    if not record then return end
+    for _, collider in ipairs(record.colliders or {}) do
+        if IsValid(collider.ent) then collider.ent:Remove() end
+    end
+    if not IsValid(ent) then return end
+    if record.group then ent:SetCollisionGroup(record.group) end
+    local phys = ent:GetPhysicsObject()
+    if IsValid(phys) and record.hullCollides ~= nil then phys:EnableCollisions(record.hullCollides) end
+end
+
+-- Only a freeze this add-on made is undone by it: Force Reset and every death
+-- used to unfreeze (and unhide) a player an admin tool had frozen (review).
+MMDVMDNPC.FrozenByAddon = MMDVMDNPC.FrozenByAddon or {}
 local function freeze_player_target(ent, frozen)
-    if is_playable_player(ent) and ent.Freeze then
-        ent:Freeze(frozen == true)
+    if not (is_playable_player(ent) and ent.Freeze) then return end
+    if frozen == true then
+        if not MMDVMDNPC.FrozenByAddon[ent] and not (ent.IsFrozen and ent:IsFrozen()) then
+            MMDVMDNPC.FrozenByAddon[ent] = true
+            ent:Freeze(true)
+        end
+    elseif MMDVMDNPC.FrozenByAddon[ent] then
+        MMDVMDNPC.FrozenByAddon[ent] = nil
+        ent:Freeze(false)
     end
 end
 
@@ -1498,10 +2014,8 @@ local function set_self_player_hidden(ply, hidden)
     end
 
     local visual = MMDVMDNPC.SelfPlaybackVisuals[ply]
-    if not visual then
-        if ply.SetNoDraw then ply:SetNoDraw(false) end
-        return
-    end
+    -- Nothing recorded: this add-on did not hide them, so it does not show them.
+    if not visual then return end
 
     if ply.SetNoDraw then ply:SetNoDraw(visual.playerNoDraw == true) end
     for weapon, oldNoDraw in pairs(visual.weapons or {}) do
@@ -1609,7 +2123,8 @@ local function stop_actor_motion(ent)
     end
 end
 
-pose_selected_npc_reference = function(ent)
+-- ply: the player selecting it (whose keep-expressions choice applies).
+pose_selected_npc_reference = function(ent, ply)
     if not is_playable_npc(ent) then return false end
 
     if MMDVMDNPC.Playbacks and MMDVMDNPC.Playbacks[ent] and MMDVMDNPC.StopPlayback then
@@ -1619,7 +2134,7 @@ pose_selected_npc_reference = function(ent)
 
     MMDVMDNPC.DebugFlexHolds[ent] = nil
     clear_all_bone_manipulations(ent)
-    clear_all_flex_weights(ent)
+    actor.reset_face(ent, ply)
     local ok, info = force_reference_pose(ent)
     stop_actor_motion(ent)
     return ok, info
@@ -1823,7 +2338,7 @@ local function build_pose_rows(ply, motion, activeFrame, noPoseReset, targetOver
         local _, forcedInfo = force_reference_pose(target)
         referenceInfo = forcedInfo or referenceInfo
         clear_all_bone_manipulations(target)
-        clear_all_flex_weights(target)
+        actor.reset_face(target, ply)
     end
 
     for index, track in ipairs(tracks) do
@@ -1930,13 +2445,13 @@ local function write_frame_payload(motion, motionID, activeFrame, startFrame, en
         net.WriteString(track.source or "")
         net.WriteString(row.resolvedName or "")
         net.WriteFloat(row.weight or 0)
-        net.WriteInt(row.flexID or -1, 16)
+        net.WriteInt(row.flexID or -1, 32)
         net.WriteBool(row.resolved == true)
         local targets = row.targets or {}
         local targetCount = math.min(#targets, 255)
         net.WriteUInt(targetCount, 8)
         for t = 1, targetCount do
-            net.WriteInt(targets[t].id, 16)
+            net.WriteInt(targets[t].id, 32)
             net.WriteString(targets[t].name or "")
         end
     end
@@ -2282,20 +2797,20 @@ local function send_build_plan(ply, job)
             net.WriteString(track.source or "")
             net.WriteString(MMDVMDNPC.FlexTargetsLabel(targets))
             net.WriteBool(targets[1] ~= nil)
-            net.WriteInt(targets[1] and targets[1].id or -1, 16)
+            net.WriteInt(targets[1] and targets[1].id or -1, 32)
             net.WriteBool(mode.animated)
             if not mode.animated then net.WriteFloat(mode.weight or 0) end
             net.WriteUInt(targetCount, 8)
             for t = 1, targetCount do
                 local target = targets[t]
-                net.WriteInt(target.id, 16)
+                net.WriteInt(target.id, 32)
                 net.WriteString(target.name or "")
                 if not targetSeen[target.id] then
                     targetSeen[target.id] = true
                     resolvedFlexes = resolvedFlexes + 1
                 end
                 job.flexes[target.id] = {
-                    name = job.ent.GetFlexName and (job.ent:GetFlexName(target.id) or "") or "",
+                    name = job.ent.GetFlexName and (MMDVMDNPC.GetModelFlexName(job.ent, target.id) or "") or "",
                     source = track.source or "",
                     mmd = track.mmd or "",
                     resolved = target.name or "",
@@ -2390,11 +2905,15 @@ local function finalize_build(ply, job)
         return
     end
 
-    -- Frames were accepted strictly in order, so job.frames is already sorted.
+    -- Frames were accepted strictly in order, so job.frames is already sorted. An imported
+    -- character's build names its build model, which other carriers of its skeleton look for,
+    -- and the carrier it was solved on (ADR 0259).
+    local buildModel = MMDVMDNPC.BuildModelKey(job.model)
     local built = {
         format = MMDVMDNPC.BuiltFormat,
         motion_id = job.motionID,
-        model = job.model,
+        model = buildModel,
+        built_on = buildModel ~= job.model and job.model or nil,
         fps = job.motion.fps or MMDVMDNPC.VMDFPS or 30,
         playback_hz = clamp_playback_hz(job.playbackHz),
         frame_start = job.startFrame,
@@ -2419,9 +2938,13 @@ local function finalize_build(ply, job)
     }
 
     file.CreateDir(MMDVMDNPC.BuiltRoot)
-    file.Write(path, built_json(built, job.jsonChunks or {}))
+    local text = built_json(built, job.jsonChunks or {})
+    file.Write(path, text)
+    MMDVMDNPC.NoteBuildModel(job.model)
+    job.jsonChunks = nil
     built.frames = job.frames
-    store_built_cache(path, built)
+    store_built_cache(path, built, #text)
+    guard.count_built_file(ply)
     clear_build_job(ply)
     send_assignment_status(ply)
 
@@ -2450,11 +2973,11 @@ local function load_built_animation(motionID, ent, options)
     if parsed.format ~= MMDVMDNPC.BuiltFormat then
         return nil, "unsupported built animation format: " .. tostring(parsed.format or "missing")
     end
-    if tostring(parsed.model or "") ~= tostring(ent:GetModel() or "") then
+    if not MMDVMDNPC.SameBuildModel(parsed.model, ent:GetModel()) then
         return nil, "built animation model does not match selected actor"
     end
 
-    store_built_cache(path, parsed)
+    store_built_cache(path, parsed, #raw)
     return parsed, path
 end
 
@@ -2480,7 +3003,7 @@ local function built_matches_scope(built, motionID, model)
     if not istable(built) then return false end
     if built.format ~= MMDVMDNPC.BuiltFormat then return false end
     if tostring(built.motion_id or "") ~= tostring(motionID or "") then return false end
-    if model ~= nil and tostring(built.model or "") ~= tostring(model or "") then return false end
+    if model ~= nil and not MMDVMDNPC.SameBuildModel(built.model, model) then return false end
     return true
 end
 
@@ -2511,9 +3034,10 @@ local function remove_matching_built_cache(motionID, model)
         removed = removed + 1
     end
 
+    -- An imported character's builds are named after its build model, which its carriers share (ADR 0259).
     local glob
     if wantModel ~= nil then
-        glob = id .. "_" .. MMDVMDNPC.SafeModelName(model) .. "_*" .. MMDVMDNPC.CacheExtension
+        glob = id .. "_" .. MMDVMDNPC.SafeModelName(MMDVMDNPC.BuildModelKey(model)) .. "_*" .. MMDVMDNPC.CacheExtension
     else
         glob = id .. "_*" .. MMDVMDNPC.CacheExtension
     end
@@ -2524,7 +3048,7 @@ local function remove_matching_built_cache(motionID, model)
         seen[path] = true
         local header = MMDVMDNPC.BuiltHeader and MMDVMDNPC.BuiltHeader(path, MMDVMDNPC.BuiltCache[path]) or nil
         if header and tostring(header.motion_id or "") == id
-            and (wantModel == nil or tostring(header.model or "") == wantModel) then
+            and (wantModel == nil or MMDVMDNPC.SameBuildModel(header.model, wantModel)) then
             drop(path)
         end
     end
@@ -3052,11 +3576,18 @@ do
         end
 
         if ent.SetFlexWeight then
+            -- A dance that keeps expressions blends from the face it found, not from 0.
+            local base = state and state.flexBase or nil
             for index, flexA in ipairs(frameA.flexes or {}) do
                 local flexB = (frameB.flexes or {})[index] or flexA
                 local flexID = tonumber(flexA[1]) or -1
                 if flexID >= 0 then
-                    ent:SetFlexWeight(flexID, math.Clamp(lerp_value(flexA[2], flexB[2], fraction) * (blend or 1), 0, 1))
+                    local weight = lerp_value(flexA[2], flexB[2], fraction)
+                    if blend then
+                        local from = base and base[flexID] or 0
+                        weight = from + (weight - from) * blend
+                    end
+                    MMDVMDNPC.SetModelFlexWeight(ent, flexID, math.Clamp(weight, 0, 1))
                 end
             end
         end
@@ -3144,11 +3675,14 @@ local function apply_runtime_eye_tracking(ent, state, now)
     end
 end
 
-function MMDVMDNPC.StopPlayback(ent, clearPose)
+-- keepFlexes: with no dance on the entity, leave its flexes alone (a dance about to start for a
+-- player who keeps expressions); a dance's own state decides otherwise.
+function MMDVMDNPC.StopPlayback(ent, clearPose, keepFlexes)
     if not is_usable_npc(ent) then return end
     MMDVMDNPC.DebugFlexHolds[ent] = nil
     local state = MMDVMDNPC.Playbacks[ent]
     MMDVMDNPC.Playbacks[ent] = nil
+    if state and state.collision then actor.stop_collision(ent, state.collision) end
     if update_rpe_body_suppression then update_rpe_body_suppression() end
     if state then send_audio_stop(state) end
     stop_camera_for_state(state)
@@ -3170,7 +3704,12 @@ function MMDVMDNPC.StopPlayback(ent, clearPose)
             ent:SetPos(state.rootBase)
         end
         clear_all_bone_manipulations(ent)
-        clear_all_flex_weights(ent)
+        if state and state.flexBase then
+            -- The dance kept the expression: only the flexes it drove go back.
+            actor.restore_flexes(ent, state.flexBase)
+        elseif state or not keepFlexes then
+            clear_all_flex_weights(ent)
+        end
         force_reference_pose(ent)
         if state then bump_pose_cut(ent) end
     end
@@ -3187,12 +3726,18 @@ function MMDVMDNPC.StopAllPlaybacksForPlayer(ply)
         targets[#targets + 1] = ent
     end
 
+    -- "Stop all" stops the dances this player started; an admin's stops everyone's
+    -- (review L-03: one player could end every other player's dances).
+    local everyone = guard.is_admin(ply)
     local stopped = 0
     for _, ent in ipairs(targets) do
         local state = MMDVMDNPC.Playbacks[ent]
+        local own = everyone or (state ~= nil and (state.ply == ply or state.initiator == ply))
         if is_playable_npc(ent) and not is_self_playback_proxy(ent) and not (state and state.selfProxy) then
-            MMDVMDNPC.StopPlayback(ent, true)
-            stopped = stopped + 1
+            if own then
+                MMDVMDNPC.StopPlayback(ent, true)
+                stopped = stopped + 1
+            end
         elseif not is_usable_npc(ent) then
             -- Tear the state down the same way update_playback_state does for an
             -- invalidated entity: otherwise a self-proxy whose realPlayer is
@@ -3221,6 +3766,13 @@ end
 local function start_playback_on_entity(ply, ent, motionID, options, playbackSettings, sharedStart, sharedDelayUntil, suppressMusic, preparedBuilt, preparedPath, preparedMotion, suppressCamera)
     if not is_usable_npc(ent) then
         local message = actor_select_prompt()
+        send_play_status(ply, "error", message)
+        return false, message
+    end
+    -- Checked again where the dance starts: a selection made while the player was
+    -- an admin does not outlive that.
+    if not guard.may_target(ply, ent) then
+        local message = guard.other_player_message()
         send_play_status(ply, "error", message)
         return false, message
     end
@@ -3254,6 +3806,7 @@ local function start_playback_on_entity(ply, ent, motionID, options, playbackSet
 
     local playbackEnt = ent
     local selfProxy = is_playable_player(ent)
+    local keepFlexes = actor.keep_flexes(ply)
     if selfProxy then
         -- Dance on foot: a seated player would leave the proxy performing at
         -- the vehicle while the hidden driver could still throttle it away.
@@ -3269,8 +3822,12 @@ local function start_playback_on_entity(ply, ent, motionID, options, playbackSet
         set_self_player_hidden(ent, true)
         set_self_player_movement_locked(ent, true)
     else
-        MMDVMDNPC.StopPlayback(playbackEnt, true)
+        MMDVMDNPC.StopPlayback(playbackEnt, true, keepFlexes)
     end
+
+    -- The Model Hotloader's Dynamic Active Ragdoll may hold this NPC hidden while a body stands in for it (hit a
+    -- moment ago, or lying where it fell): the NPC is put back where its body is before it dances.
+    if mmdhl and mmdhl.active and mmdhl.active.HandBack then mmdhl.active.HandBack(playbackEnt, "dance") end
 
     force_reference_pose(playbackEnt)
     clear_all_bone_manipulations(playbackEnt)
@@ -3280,7 +3837,14 @@ local function start_playback_on_entity(ply, ent, motionID, options, playbackSet
     if IsValid(ply) and ply:GetInfoNum("mmd_vmd_npc_disable_jiggle", 0) == 1 then
         disable_all_bone_jiggle(playbackEnt)
     end
-    clear_all_flex_weights(playbackEnt)
+    -- Keeping expressions: the dance starts from the face it finds and gives back, at its end, the
+    -- weights of the flexes it drives; the others are never touched. Otherwise every flex starts at 0.
+    local flexBase
+    if keepFlexes then
+        flexBase = actor.read_flexes(playbackEnt, actor.driven_flexes(built))
+    else
+        clear_all_flex_weights(playbackEnt)
+    end
     freeze_player_target(playbackEnt, true)
 
     playbackSettings = playbackSettings or playback_settings_from_values(nil, nil)
@@ -3330,7 +3894,10 @@ local function start_playback_on_entity(ply, ent, motionID, options, playbackSet
         cvarSuppression = begin_scoped_cvar_suppression(PLAYBACK_SUPPRESSED_CVARS),
         sentPlaying = false,
         nextTick = 0,
+        flexBase = flexBase,
     }
+    -- A dancing NPC collides through its ragdoll's bodies, not its box (unless the player turned it off).
+    MMDVMDNPC.Playbacks[playbackEnt].collision = not selfProxy and actor.start_collision(playbackEnt, ply) or nil
     if update_rpe_body_suppression then update_rpe_body_suppression() end
 
     -- Stream the motion's camera path (if any) to the initiating player so
@@ -3658,6 +4225,10 @@ local function set_playback_paused(playbackEnt, state, paused, ply)
     if tonumber(state.delayUntil) and state.delayUntil > now then
         state.delayUntil = state.delayUntil + pausedFor
     end
+    -- A pause during the end hold lengthens it by the pause.
+    if tonumber(state.endHoldUntil) then
+        state.endHoldUntil = state.endHoldUntil + pausedFor
+    end
     state.nextTick = 0
     state.nextPausedStatus = nil
     send_audio_pause(state, false)
@@ -3749,9 +4320,17 @@ local function apply_start_transition(ent, state, now, delayUntil)
     apply_built_sample(ent, frames[index], frames[index], 0, state.pelvisZOffset or 0, state, travelX, travelY, weight)
 end
 
+-- The user's request of 2026-11-16: a motion that ends (not looping) keeps its last pose this long, then the dancer
+-- returns to the reference pose.
+MMDVMDNPC.EndHoldSeconds = 3
+
 local function update_playback_state(ent, state, now)
     if not is_usable_npc(ent) then
         MMDVMDNPC.Playbacks[ent] = nil
+        -- The dancer died or was removed: its music ends with it. Without the stop, clients kept the song playing
+        -- muted (no dancer to hear it from), and a later entity given the same index brought it back mid-song.
+        send_audio_stop(state)
+        if state and state.collision then actor.stop_collision(ent, state.collision) end
         if update_rpe_body_suppression then update_rpe_body_suppression() end
         if state and state.cvarSuppression then
             end_scoped_cvar_suppression(state.cvarSuppression)
@@ -3827,6 +4406,8 @@ local function update_playback_state(ent, state, now)
     local frames = built.frames or {}
     if #frames <= 0 then
         MMDVMDNPC.Playbacks[ent] = nil
+        send_audio_stop(state)
+        if state.collision then actor.stop_collision(ent, state.collision) end
         if update_rpe_body_suppression then update_rpe_body_suppression() end
         if state.cvarSuppression then
             end_scoped_cvar_suppression(state.cvarSuppression)
@@ -3891,12 +4472,13 @@ local function update_playback_state(ent, state, now)
     apply_runtime_eye_tracking(ent, state, now)
 
     if finished then
-         
+        -- The user's request of 2026-11-16: the dancer holds the motion's last pose for MMDVMDNPC.EndHoldSeconds,
+        -- then returns to the reference pose (StopPlayback). Each tick until then applies the last frame again.
+        state.endHoldUntil = tonumber(state.endHoldUntil) or (now + math.max(0, tonumber(MMDVMDNPC.EndHoldSeconds) or 0))
+        if now < state.endHoldUntil then return end
         if state.selfProxy and IsValid(state.realPlayer) then
-             
             MMDVMDNPC.ForceResetSelfPlaybackForPlayer(state.realPlayer)
         else
-             
             MMDVMDNPC.StopPlayback(ent, true)
         end
     end
@@ -3999,6 +4581,8 @@ hook.Add("Think", "MMDVMDNPCBuiltPlaybackThink", function()
     end
     for ent, state in pairs(MMDVMDNPC.Playbacks) do
         update_playback_state(ent, state, now)
+        -- The ragdoll's bodies follow the pose this tick gave the bones.
+        if state.collision and MMDVMDNPC.Playbacks[ent] == state then actor.update_collision(ent, state.collision) end
     end
     -- Tell clients which entities are dancing. A client that did not build the
     -- dance itself (built in an earlier session, or started by someone else)
@@ -4037,7 +4621,7 @@ hook.Add("Think", "MMDVMDNPCBuiltPlaybackThink", function()
             MMDVMDNPC.DebugFlexHolds[ent] = nil
         elseif not MMDVMDNPC.Playbacks[ent] and ent.SetFlexWeight then
             for flexID, weight in pairs(held) do
-                ent:SetFlexWeight(flexID, weight)
+                MMDVMDNPC.SetModelFlexWeight(ent, flexID, weight)
             end
         end
     end
@@ -4059,6 +4643,12 @@ end)
 
 function MMDVMDNPC.OpenDebugForPlayer(ply, ent, motionID, vmdFrame)
     if not IsValid(ply) then return false, L("mmd_vmd_npc.status.invalid_player", "invalid player") end
+    -- The debug window poses its target: another player only for an admin (review H4).
+    if not guard.may_target(ply, ent) then
+        local message = guard.other_player_message()
+        send_target_status(ply, message)
+        return false, message
+    end
 
     if is_usable_npc(ent) then
         -- Selection can now be DENIED (NPC AI enabled): opening the debug
@@ -4094,6 +4684,53 @@ net.Receive("mmdvmd_motion_details_request", function(_, ply)
     queue_motion_details(ply, options)
 end)
 
+-- The built flags alone: which motions are built for the player's selected actor (its model, the
+-- player's options). A selection, an assignment, a finished or cleared build change only these, and
+-- the client asked for the whole details instead (a walk of every motion's files and a stream of every
+-- entry, twice per click: the user's report of 2026-11-14).
+actor.FlagsBytes = 60000
+function actor.send_built_flags(ply, options)
+    if not IsValid(ply) then return end
+    local ent = MMDVMDNPC.DebugTargets[ply]
+    local model = is_usable_actor(ent) and tostring(ent:GetModel() or "") or ""
+    local ids = {}
+    if model ~= "" then
+        for id in pairs(MMDVMDNPC.BuiltMotionIDs(model, options)) do ids[#ids + 1] = id end
+        table.sort(ids)
+    end
+    local count, bytes = 0, #model + 8
+    while count < #ids and count < 65535 and bytes + #ids[count + 1] + 1 <= actor.FlagsBytes do
+        count = count + 1
+        bytes = bytes + #ids[count] + 1
+    end
+    net.Start("mmdvmd_built_flags")
+        net.WriteString(model)
+        -- More than one message holds: the client asks for the full details instead.
+        net.WriteBool(count < #ids)
+        net.WriteUInt(count, 16)
+        for i = 1, count do net.WriteString(ids[i]) end
+    net.Send(ply)
+end
+
+-- At most every quarter second per player, with the latest options (a click sends a burst).
+actor.FlagsInterval = 0.25
+net.Receive("mmdvmd_built_flags_request", function(_, ply)
+    if not IsValid(ply) then return end
+    ply.MMDVMDNPCFlagsOptions = normalize_options(net.ReadBool(), net.ReadBool(), net.ReadBool(), net.ReadBool())
+    local now = CurTime()
+    local nextAllowed = tonumber(ply.MMDVMDNPCFlagsNext) or 0
+    if now < nextAllowed then
+        timer.Create("MMDVMDNPCFlags" .. ply:EntIndex(), nextAllowed - now, 1, function()
+            if not IsValid(ply) then return end
+            ply.MMDVMDNPCFlagsNext = CurTime() + actor.FlagsInterval
+            actor.send_built_flags(ply, ply.MMDVMDNPCFlagsOptions)
+        end)
+        return
+    end
+    ply.MMDVMDNPCFlagsNext = now + actor.FlagsInterval
+    actor.send_built_flags(ply, ply.MMDVMDNPCFlagsOptions)
+end)
+
 net.Receive("mmdvmd_pause_status_request", function(_, ply)
     send_pause_status(ply)
 end)
@@ -4116,12 +4753,32 @@ end)
 
 MMDVMDNPC.LastDebugFrame = MMDVMDNPC.LastDebugFrame or {}
 
+-- Each debug frame loads the motion, re-poses the selected actor and sends every
+-- bone and flex row. At most DebugFrameInterval apart per player (review L-06); a
+-- request inside the interval is answered when it ends, with the latest frame
+-- asked for, so a scrubbed slider still lands on its frame.
+guard.DebugFrameInterval = 0.1
 net.Receive("mmdvmd_debug_request", function(_, ply)
     local motionID = net.ReadString()
     local frame = net.ReadInt(32)
     -- Remembered so a flex-mapping change can push a refreshed frame back
     -- immediately (no race against the client's blind re-request timer).
     MMDVMDNPC.LastDebugFrame[ply] = { motionID = motionID, frame = frame }
+    if not IsValid(ply) then return end
+    local target = MMDVMDNPC.DebugTargets[ply]
+    if IsValid(target) and not guard.may_target(ply, target) then MMDVMDNPC.DebugTargets[ply] = nil end
+    local now = CurTime()
+    local nextAllowed = tonumber(ply.MMDVMDNPCDebugNext) or 0
+    if now < nextAllowed then
+        timer.Create("MMDVMDNPCDebug" .. ply:EntIndex(), nextAllowed - now, 1, function()
+            local last = IsValid(ply) and MMDVMDNPC.LastDebugFrame[ply] or nil
+            if not last then return end
+            ply.MMDVMDNPCDebugNext = CurTime() + guard.DebugFrameInterval
+            send_debug_frame(ply, last.motionID, last.frame)
+        end)
+        return
+    end
+    ply.MMDVMDNPCDebugNext = now + guard.DebugFrameInterval
     send_debug_frame(ply, motionID, frame)
 end)
 
@@ -4136,10 +4793,15 @@ net.Receive("mmdvmd_debug_apply", function(_, ply)
     local ent = net.ReadEntity()
     local count = math.Clamp(net.ReadUInt(16), 0, 4096)
     if not is_usable_npc(ent) or MMDVMDNPC.DebugTargets[ply] ~= ent then return end
+    if not guard.may_target(ply, ent) then return end
 
     force_reference_pose(ent)
     clear_all_bone_manipulations(ent)
-    clear_all_flex_weights(ent)
+    local keepFlexes = actor.keep_flexes(ply)
+    if not keepFlexes then
+        actor.debugFaces[ent] = nil
+        clear_all_flex_weights(ent)
+    end
 
     local maxBones = ent:GetBoneCount() or 0
     for _ = 1, count do
@@ -4155,13 +4817,13 @@ net.Receive("mmdvmd_debug_apply", function(_, ply)
     end
 
     local flexCount = math.Clamp(net.ReadUInt(16), 0, 4096)
-    local maxFlexes = ent.GetFlexNum and (ent:GetFlexNum() or 0) or 0
     local held = {}
     for _ = 1, flexCount do
-        local flexID = net.ReadInt(16)
+        local flexID = net.ReadInt(32)
         local weight = math.Clamp(net.ReadFloat(), 0, 1)
-        if ent.SetFlexWeight and flexID >= 0 and flexID < maxFlexes then
-            ent:SetFlexWeight(flexID, weight)
+        -- Keeping expressions: remember what this flex was before the window first moved it.
+        if keepFlexes then actor.note_debug_face(ent, flexID) end
+        if MMDVMDNPC.SetModelFlexWeight(ent, flexID, weight) then
             held[flexID] = weight
         end
     end
@@ -4187,7 +4849,7 @@ net.Receive("mmdvmd_debug_close", function(_, ply)
         -- next tick anyway and a forced reference pose would visibly pop.
         if not MMDVMDNPC.Playbacks[ent] and not is_playable_player(ent) then
             clear_all_bone_manipulations(ent)
-            clear_all_flex_weights(ent)
+            actor.reset_face(ent, ply)
             force_reference_pose(ent)
             setup_bones_now(ent)
         end
@@ -4326,8 +4988,12 @@ net.Receive("mmdvmd_flex_override_unassign", function(_, ply)
     push_debug_frame_refresh(ply)
 end)
 
+-- The menu's "select myself" (cl_menu.lua RequestSelectSelf, the only sender) names
+-- the local player. Anything else is chosen in the world with the tool gun, where
+-- CanTool and the tool's own checks apply.
 net.Receive("mmdvmd_select_target", function(_, ply)
     local ent = net.ReadEntity()
+    if ent ~= ply then return end
     local ok, err = MMDVMDNPC.SelectTargetForPlayer(ply, ent)
     if not ok and err then MMDVMDNPC.Chat(ply, err) end
 end)
@@ -4361,6 +5027,9 @@ local function start_build_for_entity(ply, ent, motionID, options, playbackSetti
     if not is_usable_npc(ent) then
         return false, "selected actor is no longer valid"
     end
+    if not guard.may_target(ply, ent) then return false, guard.other_player_message() end
+    local refusal = guard.build_refusal(ply)
+    if refusal then return false, refusal end
     local referenceOK, referenceErr = require_reference_sequence_for_actor(ply, ent, true)
     if not referenceOK then return false, referenceErr end
     if not ai_disabled_enabled() then
@@ -4461,6 +5130,11 @@ local function queue_build_for_player(ply, ent, motionID, options, path, playbac
         send_build_progress(ply, "building", active or {}, message)
         send_play_status(ply, "building", message)
         return true, message
+    end
+    local refusal = guard.build_refusal(ply, #MMDVMDNPC.BuildQueues[ply])
+    if refusal then
+        send_play_status(ply, "error", refusal)
+        return false, refusal
     end
 
     local request = {
@@ -4695,7 +5369,7 @@ function MMDVMDNPC.AssignActorForPlayer(ply, ent, motionID, options, playbackSet
     set.order[#set.order + 1] = ent
     set.byEnt[ent] = assignment
     MMDVMDNPC.DebugTargets[ply] = ent
-    pose_selected_npc_reference(ent)
+    pose_selected_npc_reference(ent, ply)
     send_target_status(ply, LF("mmd_vmd_npc.status.assigned_motion_to_npc_fmt", id, tostring(ent)))
 
     local status = assignment_build_status(ply, assignment)
@@ -4769,7 +5443,7 @@ net.Receive("mmdvmd_build_frame_result", function(_, ply)
     if layoutFlexCount > maxFlexCount then return end
     local layoutFlexes = {}
     for i = 1, layoutFlexCount do
-        layoutFlexes[i] = net.ReadInt(16)
+        layoutFlexes[i] = net.ReadInt(32)
     end
 
     local frames = {}
@@ -4803,7 +5477,7 @@ net.Receive("mmdvmd_build_frame_result", function(_, ply)
             local flexCount = net.ReadUInt(16)
             if flexCount > maxFlexCount then return end
             for i = 1, flexCount do
-                local flexID = net.ReadInt(16)
+                local flexID = net.ReadInt(32)
                 flexes[i] = { flexID, math.Clamp(finite_number(net.ReadFloat()), 0, 1) }
             end
         end
@@ -4823,12 +5497,23 @@ net.Receive("mmdvmd_build_frame_result", function(_, ply)
         for _, f in ipairs(frameData.flexes) do
             local flexID = f[1]
             if flexID >= 0 and not job.flexes[flexID] then
-                job.flexes[flexID] = job.ent.GetFlexName and (job.ent:GetFlexName(flexID) or "") or ""
+                job.flexes[flexID] = job.ent.GetFlexName and (MMDVMDNPC.GetModelFlexName(job.ent, flexID) or "") or ""
             end
         end
     end
+    local chunkText = table.concat(chunk, ",")
+    job.jsonBytes = (tonumber(job.jsonBytes) or 0) + #chunkText + 1
+    if job.jsonBytes > guard.MaxBuildJsonBytes then
+        local abortedID = job.id
+        local message = string.format(L("mmd_vmd_npc.status.build_too_large_fmt", "build stopped: the built animation would exceed %d MB"), math.floor(guard.MaxBuildJsonBytes / 1048576))
+        clear_build_job(ply)
+        send_build_done(ply, false, "", message, abortedID)
+        send_play_status(ply, "error", message, job.ent)
+        if start_next_queued_build then start_next_queued_build(ply) end
+        return
+    end
     job.jsonChunks = job.jsonChunks or {}
-    job.jsonChunks[#job.jsonChunks + 1] = table.concat(chunk, ",")
+    job.jsonChunks[#job.jsonChunks + 1] = chunkText
 
     job.currentFrame = firstFrame + resultCount
     local inflight = job.inflight or {}

@@ -130,6 +130,13 @@ TOOL.ClientConVar = {
     fast_build = "1",
     build_frames_per_batch = "64",
     playback_hz = "240",
+    -- The user's requests of 2026-11-14: keep the flexes a motion does not animate (off: every flex
+    -- starts at 0, as before), and a dancing NPC collides through its ragdoll's bodies (on).
+    keep_flexes = "0",
+    ragdoll_collision = "1",
+    -- The user's request of 2026-11-16: how hard those bodies push what they touch, in percent of the weight of the
+    -- character's own ragdoll (before, they could not be moved and sent props flying).
+    ragdoll_push = "100",
 }
 
 if CLIENT then
@@ -156,9 +163,15 @@ local function notify_blocked(ply, message, ent)
     end
 end
 
+-- The entity a click means: a dancing NPC's collision body stands for the NPC.
+local function traced_actor(trace)
+    local ent = trace and trace.Entity or nil
+    return MMDVMDNPC.ActorForTraceEntity and MMDVMDNPC.ActorForTraceEntity(ent) or ent
+end
+
 local function assign_target(tool, trace)
     local owner = tool:GetOwner()
-    local ent = trace and trace.Entity or nil
+    local ent = traced_actor(trace)
     if not IsValid(ent) or not (ent.IsNPC and ent:IsNPC()) then
         notify_blocked(owner, L("mmd_vmd_npc.error.left_click_valid_npc"))
         return false
@@ -180,7 +193,7 @@ end
 
 local function open_selected_motion(tool, trace)
     local owner = tool:GetOwner()
-    local ent = trace and trace.Entity or nil
+    local ent = traced_actor(trace)
     if not IsValid(ent) or not ((ent.IsNPC and ent:IsNPC()) or (ent.IsPlayer and ent:IsPlayer())) then
         ent = MMDVMDNPC.DebugTargets and MMDVMDNPC.DebugTargets[owner] or nil
     end
@@ -245,8 +258,9 @@ function TOOL:RightClick(trace)
         end
     end
     if MMDVMDNPC.TogglePlaybackPauseForPlayer then
-        local ok, err = MMDVMDNPC.TogglePlaybackPauseForPlayer(owner, trace and trace.Entity or nil)
-        if not ok and err then notify_blocked(owner, err, trace and trace.Entity or nil) end
+        local ent = traced_actor(trace)
+        local ok, err = MMDVMDNPC.TogglePlaybackPauseForPlayer(owner, ent)
+        if not ok and err then notify_blocked(owner, err, ent) end
         return ok == true
     end
     return false
@@ -312,6 +326,7 @@ function TOOL:Reload()
 end
 
 function TOOL.BuildCPanel(panel)
+    if NATIVELOADER_I18N then NATIVELOADER_I18N.PreparePanel(panel) end
     panel:ClearControls()
     panel:Help(L("mmd_vmd_npc.ui.tool_help"))
 
@@ -753,9 +768,28 @@ function TOOL.BuildCPanel(panel)
         return string.find(haystack, query, 1, true) ~= nil
     end
 
+    -- What the list showed last time: the details and list hooks fire after many actions, and a
+    -- rebuild of every row (hundreds of panels) at each was the add-on's main stall in the user's
+    -- report of 2026-11-14 (the selected actor's built flags, which this list does not show, were the
+    -- only change).
+    local lastListSignature
+
+    local function select_line_quietly(line)
+        if not line or line:IsLineSelected() then return end
+        -- Purely visual re-selection: the motion convar already holds this
+        -- id, so suppress OnRowSelected (it would fire a console command +
+        -- an audio-settings net request per rebuild — i.e. per keystroke).
+        suppressRowSelect = true
+        if motionList.SelectItem then
+            motionList:SelectItem(line)
+        elseif line.SetSelected then
+            line:SetSelected(true)
+        end
+        suppressRowSelect = false
+    end
+
     local function refresh_motion_list_now()
         if not IsValid(motionList) then return end
-        motionList:Clear()
         local current = GetConVar("mmd_vmd_npc_motion")
         local selected = current and current:GetString() or ""
         local selectedLine = nil
@@ -799,36 +833,47 @@ function TOOL.BuildCPanel(panel)
             if a.sortKey ~= b.sortKey then return a.sortKey < b.sortKey end
             return a.id < b.id
         end)
-        for _, row in ipairs(rows) do
-            local line = motionList:AddLine(motion_display_name(row.meta or row.id), english_text(row.meta), stool_category_text(row.meta), duration_text(row.meta))
+        local texts, signature = {}, {}
+        local selectedShown = false
+        for i, row in ipairs(rows) do
+            texts[i] = { motion_display_name(row.meta or row.id), english_text(row.meta), stool_category_text(row.meta), duration_text(row.meta) }
+            signature[i] = row.id .. "\1" .. table.concat(texts[i], "\1")
+            if row.id == selected then selectedShown = true end
+        end
+        -- The selected motion keeps a row even when it is missing from the list (deleted) or hidden by
+        -- the active filters.
+        local extra
+        if selected ~= "" and not selectedShown then
+            extra = { seen[selected] and motion_display_name(selected) or selected, english_text(detailsByID[selected]),
+                stool_category_text(detailsByID[selected]),
+                seen[selected] and duration_text(detailsByID[selected]) or L("mmd_vmd_npc.ui.missing") }
+            signature[#signature + 1] = selected .. "\1" .. table.concat(extra, "\1")
+        end
+        local signatureText = table.concat(signature, "\2")
+        if signatureText == lastListSignature and #motionList:GetLines() == #signature then
+            -- Same rows: point them at the current details and keep the selection.
+            for _, line in ipairs(motionList:GetLines()) do
+                line.Meta = detailsByID[line.MotionID] or line.Meta
+                if line.MotionID == selected then selectedLine = line end
+            end
+            select_line_quietly(selectedLine)
+            return
+        end
+        lastListSignature = signatureText
+
+        motionList:Clear()
+        for i, row in ipairs(rows) do
+            local line = motionList:AddLine(unpack(texts[i]))
             line.MotionID = row.id
             line.Meta = row.meta
             if row.id == selected then selectedLine = line end
         end
-
-        -- Keep the currently selected motion visible even when it is missing
-        -- from the list (deleted) or hidden by the active filters.
-        if selected ~= "" and not selectedLine then
-            local label = seen[selected] and motion_display_name(selected) or selected
-            selectedLine = motionList:AddLine(label, english_text(detailsByID[selected]),
-                stool_category_text(detailsByID[selected]),
-                seen[selected] and duration_text(detailsByID[selected]) or L("mmd_vmd_npc.ui.missing"))
+        if extra then
+            selectedLine = motionList:AddLine(unpack(extra))
             selectedLine.MotionID = selected
             selectedLine.Meta = detailsByID[selected]
         end
-
-        if selectedLine then
-            -- Purely visual re-selection: the motion convar already holds this
-            -- id, so suppress OnRowSelected (it would fire a console command +
-            -- an audio-settings net request per rebuild — i.e. per keystroke).
-            suppressRowSelect = true
-            if motionList.SelectItem then
-                motionList:SelectItem(selectedLine)
-            elseif selectedLine.SetSelected then
-                selectedLine:SetSelected(true)
-            end
-            suppressRowSelect = false
-        end
+        select_line_quietly(selectedLine)
     end
 
     -- The list/details hooks fire in bursts around every action; coalesce the
@@ -936,69 +981,6 @@ function TOOL.BuildCPanel(panel)
 
     refresh_motion_list()
     hook.Add("MMDVMDNPCMotionListUpdated", hookID, refresh_motion_list)
-
-    -- In-game ("hot") motion import reads the player's files through Model
-    -- Hotloader's file access: the import button while that is available,
-    -- otherwise a small notice with a Resolve button (cl_importer.lua).
-    local importHolder = vgui.Create("DPanel")
-    importHolder:SetPaintBackground(false)
-    importHolder:SetTall(30)
-    motionTab:AddItem(importHolder)
-    local importState
-    local function update_import_control()
-        if not IsValid(importHolder) then return end
-        local available, reason, code = false, L("mmd_vmd_npc.import.not_installed"), "not_installed"
-        if MMDVMDNPC.ImporterAvailability then available, reason, code = MMDVMDNPC.ImporterAvailability() end
-        local state = available and "available" or (tostring(code) .. ":" .. tostring(reason))
-        if state == importState then return end
-        importState = state
-        importHolder:Clear()
-        importHolder.PerformLayout = nil
-        importHolder.Think = nil
-        if available then
-            local importButton = vgui.Create("DButton", importHolder)
-            importButton:Dock(FILL)
-            importButton:SetText(L("mmd_vmd_npc.import.button"))
-            importButton:SetTooltip(L("mmd_vmd_npc.import.button_tip"))
-            importButton.DoClick = function() MMDVMDNPC.OpenMotionImporter() end
-            paint_colored_button(importButton, Color(46, 150, 90))
-            importHolder:SetTall(30)
-        else
-            local resolveButton = vgui.Create("DButton", importHolder)
-            resolveButton:SetText(L("mmd_vmd_npc.import.resolve"))
-            resolveButton:SetWide(80)
-            resolveButton:SetTall(24)
-            resolveButton.DoClick = function() MMDVMDNPC.OpenImporterResolve() end
-            local notice = vgui.Create("DLabel", importHolder)
-            notice:SetFont("DermaDefault")
-            notice:SetTextColor(Color(255, 170, 70))
-            notice:SetWrap(true)
-            notice:SetAutoStretchVertical(true)
-            notice:SetText(code == "not_installed" and reason or L("mmd_vmd_npc.import.unavailable_short"))
-            notice:SetTooltip(reason)
-            importHolder.PerformLayout = function(self, w)
-                resolveButton:SetPos(w - resolveButton:GetWide(), 0)
-                notice:SetPos(0, 0)
-                notice:SetWide(math.max(40, w - resolveButton:GetWide() - 6))
-            end
-            -- The wrapped notice sets its own height; the row follows it.
-            importHolder.Think = function(self)
-                local need = math.max(resolveButton:GetTall(), notice:GetTall())
-                if self:GetTall() ~= need then
-                    self:SetTall(need)
-                    local wrapper = self:GetParent()
-                    if IsValid(wrapper) then wrapper:InvalidateLayout() end
-                    motionTab:InvalidateLayout()
-                end
-            end
-        end
-        importHolder:InvalidateLayout()
-        local wrapper = importHolder:GetParent()
-        if IsValid(wrapper) then wrapper:InvalidateLayout() end
-        motionTab:InvalidateLayout()
-    end
-    update_import_control()
-    hook.Add("MMDVMDNPCImportAvailabilityChanged", hookID .. "_Import", update_import_control)
 
     colored_button(motionTab, L("mmd_vmd_npc.ui.open_motion_manager"), Color(60, 130, 210), function()
         RunConsoleCommand("mmdvmd_menu")
@@ -1112,6 +1094,10 @@ function TOOL.BuildCPanel(panel)
     add_slider(playbackTab, L("mmd_vmd_npc.ui.pelvis_z_offset"), "mmd_vmd_npc_pelvis_z_offset", -16, 16, 1)
     add_slider(playbackTab, L("mmd_vmd_npc.ui.thirdperson_distance"), "mmd_vmd_npc_thirdperson_distance", 40, 260, 0)
     add_slider(playbackTab, L("mmd_vmd_npc.ui.thirdperson_height"), "mmd_vmd_npc_thirdperson_height", -20, 90, 0)
+    add_checkbox_with_help(playbackTab, L("mmd_vmd_npc.ui.keep_flexes"), "mmd_vmd_npc_keep_flexes", L("mmd_vmd_npc.ui.keep_flexes_help"))
+    add_checkbox_with_help(playbackTab, L("mmd_vmd_npc.ui.ragdoll_collision"), "mmd_vmd_npc_ragdoll_collision", L("mmd_vmd_npc.ui.ragdoll_collision_help"))
+    add_slider(playbackTab, L("mmd_vmd_npc.ui.ragdoll_push"), "mmd_vmd_npc_ragdoll_push", 0, 500, 0)
+    playbackTab:Help(L("mmd_vmd_npc.ui.ragdoll_push_help"))
 
     section(playbackTab, L("mmd_vmd_npc.ui.stage_movement"), Color(120, 220, 190))
     add_slider(playbackTab, L("mmd_vmd_npc.ui.stage_jumps"), "mmd_vmd_npc_stage_jumps", 0, 100, 0)
@@ -1181,11 +1167,16 @@ function TOOL.BuildCPanel(panel)
         local current = GetConVar("mmd_vmd_npc_motion")
         local motionID = current and current:GetString() or ""
         if motionID ~= "" and MMDVMDNPC and MMDVMDNPC.OpenDebugMenu then
-            MMDVMDNPC.OpenDebugMenu(motionID, -1)
+            -- Hidden debug windows come back too (ADR 0264).
+            local open = MMDVMDNPC.ShowDebugMenu or MMDVMDNPC.OpenDebugMenu
+            open(motionID, -1)
         else
             print("[MMD VMD] " .. L("mmd_vmd_npc.error.select_motion"))
         end
     end)
+    -- ADR 0264: the player's own key that hides the debug windows or shows them again.
+    key_binder(advancedTab, L("mmd_vmd_npc.ui.debug_panels_key"), "mmd_vmd_npc_debug_panels_key", Color(180, 180, 180))
+    advancedTab:Help(L("mmd_vmd_npc.ui.debug_panels_key_help"))
 
     -- Camera tab -----------------------------------------------------------------
     section(cameraTab, L("mmd_vmd_npc.ui.tab.camera"), Color(120, 200, 255))
@@ -1193,6 +1184,7 @@ function TOOL.BuildCPanel(panel)
     key_binder(cameraTab, L("mmd_vmd_npc.camera.hotkey_label"), "mmd_vmd_npc_camera_key", Color(120, 200, 255))
     cameraTab:Help(L("mmd_vmd_npc.camera.hotkey_help"))
     add_checkbox_with_help(cameraTab, L("mmd_vmd_npc.camera.auto_option"), "mmd_vmd_npc_camera_auto", L("mmd_vmd_npc.camera.auto_option_help"))
+    add_checkbox_with_help(cameraTab, L("mmd_vmd_npc.camera.hide_player"), "mmd_vmd_npc_cam_hide_player", L("mmd_vmd_npc.camera.hide_player_help"))
     add_checkbox_with_help(cameraTab, L("mmd_vmd_npc.camera.follow"), "mmd_vmd_npc_cam_follow", L("mmd_vmd_npc.camera.follow_help"))
     add_slider(cameraTab, L("mmd_vmd_npc.camera.follow_margin"), "mmd_vmd_npc_cam_follow_margin", 0, 0.9, 2)
     add_slider(cameraTab, L("mmd_vmd_npc.camera.follow_speed"), "mmd_vmd_npc_cam_follow_speed", 1, 30, 0)
@@ -1211,36 +1203,9 @@ function TOOL.BuildCPanel(panel)
     add_slider(cameraTab, L("mmd_vmd_npc.camera.pitch"), "mmd_vmd_npc_cam_pitch", -90, 90, 0)
     add_slider(cameraTab, L("mmd_vmd_npc.camera.fov_offset"), "mmd_vmd_npc_cam_fov", -80, 80, 0)
 
-    -- RTX-Remix lighting tab -----------------------------------------------------
-    section(lightingTab, L("mmd_vmd_npc.ui.tab.lighting"), Color(255, 220, 120))
-    lightingTab:Help(L("mmd_vmd_npc.lighting.tab_help"))
-    add_checkbox_with_help(lightingTab, L("mmd_vmd_npc.lighting.enable"), "mmd_vmd_npc_flashlight_enabled", L("mmd_vmd_npc.lighting.enable_help"))
-    key_binder(lightingTab, L("mmd_vmd_npc.lighting.hotkey_label"), "mmd_vmd_npc_flashlight_key", Color(255, 220, 120))
-    lightingTab:Help(L("mmd_vmd_npc.lighting.hotkey_help"))
-    add_checkbox_with_help(lightingTab, L("mmd_vmd_npc.lighting.follow_eye"), "mmd_vmd_npc_flashlight_follow_eye", L("mmd_vmd_npc.lighting.follow_eye_help"))
-    add_checkbox_with_help(lightingTab, L("mmd_vmd_npc.lighting.shadows"), "mmd_vmd_npc_flashlight_shadows", L("mmd_vmd_npc.lighting.shadows_help"))
-
-    section(lightingTab, L("mmd_vmd_npc.lighting.beam"), Color(255, 220, 120))
-    add_slider(lightingTab, L("mmd_vmd_npc.lighting.brightness"), "mmd_vmd_npc_flashlight_brightness", 0, 100, 2)
-    add_slider(lightingTab, L("mmd_vmd_npc.lighting.fov"), "mmd_vmd_npc_flashlight_fov", 5, 170, 0)
-    add_slider(lightingTab, L("mmd_vmd_npc.lighting.distance"), "mmd_vmd_npc_flashlight_distance", 128, 8192, 0)
-    add_slider(lightingTab, L("mmd_vmd_npc.lighting.nearz"), "mmd_vmd_npc_flashlight_nearz", 1, 64, 0)
-
-    section(lightingTab, L("mmd_vmd_npc.lighting.rtx_shaping"), Color(255, 220, 120))
-    lightingTab:Help(L("mmd_vmd_npc.lighting.rtx_shaping_help"))
-    add_slider(lightingTab, L("mmd_vmd_npc.lighting.rtx_radius"), "mmd_vmd_npc_flashlight_rtx_radius", 1, 200, 0)
-    add_slider(lightingTab, L("mmd_vmd_npc.lighting.rtx_softness"), "mmd_vmd_npc_flashlight_rtx_softness", 0, 1, 2)
-    add_slider(lightingTab, L("mmd_vmd_npc.lighting.rtx_volumetric"), "mmd_vmd_npc_flashlight_rtx_volumetric", 0, 5, 1)
-
-    section(lightingTab, L("mmd_vmd_npc.lighting.color"), Color(255, 220, 120))
-    add_slider(lightingTab, L("mmd_vmd_npc.lighting.color_r"), "mmd_vmd_npc_flashlight_color_r", 0, 255, 0)
-    add_slider(lightingTab, L("mmd_vmd_npc.lighting.color_g"), "mmd_vmd_npc_flashlight_color_g", 0, 255, 0)
-    add_slider(lightingTab, L("mmd_vmd_npc.lighting.color_b"), "mmd_vmd_npc_flashlight_color_b", 0, 255, 0)
-
-    section(lightingTab, L("mmd_vmd_npc.lighting.offset"), Color(255, 220, 120))
-    add_slider(lightingTab, L("mmd_vmd_npc.lighting.offset_forward"), "mmd_vmd_npc_flashlight_offset_forward", -64, 64, 0)
-    add_slider(lightingTab, L("mmd_vmd_npc.lighting.offset_right"), "mmd_vmd_npc_flashlight_offset_right", -64, 64, 0)
-    add_slider(lightingTab, L("mmd_vmd_npc.lighting.offset_up"), "mmd_vmd_npc_flashlight_offset_up", -64, 64, 0)
+    -- RTX-Remix lighting tab: the same builder the RTX Remix spawn-menu tab uses (cl_flashlight.lua),
+    -- so the two pages bind the same settings and cannot drift apart.
+    if MMDVMDNPC.BuildLightingControls then MMDVMDNPC.BuildLightingControls(lightingTab) end
 
     update_eye_status = function()
         if not IsValid(eyeStatusLabel) then return end
@@ -1370,7 +1335,6 @@ function TOOL.BuildCPanel(panel)
         hook.Remove("MMDVMDNPCMotionDetailsUpdated", hookID .. "_Details")
         hook.Remove("MMDVMDNPCAudioSettingsUpdated", hookID .. "_Audio")
         hook.Remove("MMDVMDNPCPauseStatusUpdated", hookID .. "_Pause")
-        hook.Remove("MMDVMDNPCImportAvailabilityChanged", hookID .. "_Import")
     end
     update_target()
     update_assignments()

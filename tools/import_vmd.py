@@ -292,6 +292,42 @@ def decode_cp932(raw: bytes) -> str:
     return raw.decode("cp932", errors="replace")
 
 
+def decode_vmd_morph_name(raw: bytes) -> str:
+    """A VMD morph name as MMD, nanoem and the addon read it (MultiByteToWideChar(932)).
+
+    At most 15 bytes, up to the first NUL. A lead byte and its trail byte are one
+    character, and U+30FB when the pair is not valid CP932; a lead byte without
+    its trail (a name cut at the 15th byte) is U+30FB too. The in-game importer
+    of the RTX Remix package's copy of the addon follows the same rule
+    (MMDVMDNPC.DecodeVMDMorphName), so both write the same "m" names.
+    """
+    raw = raw[:15]
+    out: list[str] = []
+    i = 0
+    while i < len(raw):
+        a = raw[i]
+        if a == 0:
+            break
+        lead = 0x81 <= a <= 0x9F or 0xE0 <= a <= 0xFC
+        b = raw[i + 1] if i + 1 < len(raw) else 0
+        if lead and i < 14 and b != 0:
+            try:
+                out.append(bytes((a, b)).decode("cp932"))
+            except UnicodeDecodeError:
+                out.append("\u30fb")
+            i += 2
+            continue
+        if lead:
+            out.append("\u30fb")
+        else:
+            try:
+                out.append(bytes((a,)).decode("cp932"))
+            except UnicodeDecodeError:
+                out.append("\u30fb")
+        i += 1
+    return "".join(out)
+
+
 def read_count_or_zero(handle) -> int:
     data = handle.read(4)
     if len(data) < 4:
@@ -333,7 +369,7 @@ def parse_vmd(path: Path) -> ParsedVMD:
             max_frame = max(max_frame, frame)
 
         for _ in range(read_count_or_zero(handle)):
-            name = decode_cp932(read_exact(handle, 15))
+            name = decode_vmd_morph_name(read_exact(handle, 15))
             frame = read_u32(handle)
             weight = struct.unpack("<f", read_exact(handle, 4))[0]
             morph_frames.setdefault(name, []).append(MorphFrame(frame, weight))
@@ -409,6 +445,37 @@ def load_flex_mapping() -> dict[str, str]:
     # Motions sometimes already use the renamed Source flex names.
     for value in list(mapping.values()):
         mapping.setdefault(value, value)
+    return mapping
+
+
+# The names a motion's flex tracks give these expressions ("g"): the names the
+# Model Hotloader's PMX rigs give the same morphs, as the in-game importer of
+# the RTX Remix package's copy of the addon writes them. The bundled model's own names in
+# source_models/flex_mmd_to_source.py stay as they are. The addon binds a track
+# by its MMD name first; an ordinary Source model still finds its older name
+# (eye_blink_happy for 笑い, ...) through flex_mapping_table.json's alias groups
+# and the addon's legacy hints.
+MOTION_FLEX_NAMES = {
+    "なごみ": "eyes_peaceful",
+    "にこり": "brows_cheerful",
+    "にやり": "mouth_smug",
+    "はぅ": "eyes_sqeeze",
+    "ぺろっ": "mouth_tongue_out",
+    "ん": "mouth_n",
+    "ジト目": "eyes_stare",
+    "下": "brows_down",
+    "口角上げ": "mouth_up",
+    "口角下げ": "mouth_down",
+    "照れ": "misc_blush",
+    "笑い": "eyes_blink_smile",
+    "ｷﾘｯ": "eyes_sharp",
+}
+
+
+def load_motion_flex_mapping() -> dict[str, str]:
+    """The flex map motion JSON uses: load_flex_mapping() with MOTION_FLEX_NAMES."""
+    mapping = load_flex_mapping()
+    mapping.update(MOTION_FLEX_NAMES)
     return mapping
 
 
@@ -1521,7 +1588,8 @@ def gmod_sound_output_path(gmod_dir: Path, sound_identifier: str) -> Path:
 
 def gmod_music_file(gmod_dir: Path, sound_rel: str) -> tuple[Path, Path]:
     """A motion's music file and the folder it must stay inside. This
-    importer writes music into the sound folder; the addon's in-game importer
+    importer writes music into the sound folder; the in-game importer (in the
+    RTX Remix package's copy of the addon, and earlier versions of this one)
     writes it into data/mmd_vmd_npc/music (GMod Lua can write only into data/)
     and records it as "data/mmd_vmd_npc/music/<id>.<ext>"."""
     relative = safe_relative_path(sound_rel)
@@ -2908,13 +2976,16 @@ def additive_merge_flex_tracks(existing: dict[str, object], incoming: dict[str, 
 
 def build_motion_json_flex_tracks_from_vmd(vmd_path: Path) -> list[dict[str, object]]:
     motion = parse_vmd(vmd_path)
-    flex_map = load_flex_mapping()
+    flex_map = load_motion_flex_mapping()
     flexes: list[dict[str, object]] = []
 
+    # Every named morph is kept, mapped or not: the addon binds a track to the
+    # model's morph of the same MMD name first, so a custom morph name still
+    # plays on a model that has it. An unmapped track's GMod name is its own.
     for mmd_name, frames in sorted(motion.morph_frames.items()):
-        source_name = flex_map.get(mmd_name, "")
-        if not source_name:
+        if not mmd_name:
             continue
+        source_name = flex_map.get(mmd_name) or mmd_name
         keys = compact_morph_keyframes(frames)
         if keys:
             flexes.append({"m": mmd_name, "g": source_name, "k": keys})
@@ -2939,7 +3010,9 @@ def merge_motion_json_flex_tracks(
         tracks = build_motion_json_flex_tracks_from_vmd(vmd_path)
         emit_progress(progress, f"Parsed {len(tracks)} mapped flex track(s) from {source_label}: {vmd_path}")
         for track in tracks:
-            source = str(track.get("g") or "")
+            # Distinct MMD names stay distinct even when their GMod names
+            # coincide: merge only the same VMD identity across input files.
+            source = str(track.get("m") or "")
             if not source:
                 continue
             if source in seen_sources:

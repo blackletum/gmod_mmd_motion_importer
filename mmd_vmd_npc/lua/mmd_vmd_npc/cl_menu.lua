@@ -38,9 +38,22 @@ end
 -- User-adjustable size for the Motion Manager and Raw Animation Debug windows.
 CreateClientConVar("mmd_vmd_npc_menu_scale", "1", true, false, "Size multiplier for the Motion Manager and debug windows")
 
+-- The player's multiplier on top of the screen's own scale, 1 at 1080p and 2 at 2160p, as Model
+-- Hotloader's External Models scales: at 4K the importer's text was half the spawn menu's
+-- (native loader review R4, 2026-10-31).
 function MMDVMDNPC.MenuScale()
     local cv = GetConVar("mmd_vmd_npc_menu_scale")
-    return math.Clamp(cv and cv:GetFloat() or 1, 0.6, 2.0)
+    local screen = math.Clamp((isfunction(ScrH) and ScrH() or 1080) / 1080, 1, 2)
+    return math.Clamp(cv and cv:GetFloat() or 1, 0.6, 2.0) * screen
+end
+
+-- GUI Scaler (Workshop 3495129511) resizes buttons and swaps Derma's fonts in the spawn menu (or in
+-- every panel). These panels size themselves from MenuScale(), so they opt out of that second
+-- scaling as Model Hotloader's do: GUI Scaler skips a panel marked gScF.
+function MMDVMDNPC.OwnScale(panel)
+    if not IsValid(panel) or not GetConVar("guiscaler_scale_multiplier") then return end
+    panel.gScF = true
+    for _, child in ipairs(panel:GetChildren()) do MMDVMDNPC.OwnScale(child) end
 end
 
 -- Named fonts, recreated at (base size * menu scale). Recreating a font under the
@@ -94,6 +107,79 @@ local function style_manager_list_line(line)
     end
 end
 
+-- How the Motion Manager and the importer look. Their windows keep Derma's
+-- default look ("window"). A host panel can ask for "light": the colours and
+-- flat button styles of Model Hotloader's External Models tab, for the RTX
+-- package's spawn-menu tab that shows both beside it.
+MMDVMDNPC.UIThemes = {
+    window = {
+        name = "window",
+        text = Color(235, 238, 242),
+        muted = Color(150, 158, 168),
+        warning = Color(255, 190, 90),
+        error = Color(255, 110, 100),
+        success = Color(110, 220, 130),
+    },
+    light = {
+        name = "light",
+        light = true,
+        background = Color(246, 248, 251),
+        text = Color(31, 43, 58),
+        muted = Color(93, 109, 127),
+        accent = Color(34, 109, 185),
+        warning = Color(191, 120, 22),
+        error = Color(180, 46, 46),
+        success = Color(33, 138, 84),
+        -- Fill, hovered fill and text of each button style.
+        buttons = {
+            primary = { Color(34, 109, 185), Color(28, 123, 216), Color(255, 255, 255) },
+            success = { Color(33, 138, 84), Color(40, 158, 97), Color(255, 255, 255) },
+            danger = { Color(249, 228, 228), Color(244, 211, 211), Color(166, 38, 38) },
+            secondary = { Color(232, 237, 242), Color(218, 229, 240), Color(31, 43, 58) },
+        },
+        disabled = { Color(226, 230, 235), Color(93, 109, 127) },
+    },
+}
+
+function MMDVMDNPC.UITheme(theme)
+    if istable(theme) then return theme end
+    return MMDVMDNPC.UIThemes[theme] or MMDVMDNPC.UIThemes.window
+end
+
+-- A light theme's text colour on a label, or on the label of a checkbox or
+-- slider. The window theme keeps Derma's own colours, as the windows had them.
+function MMDVMDNPC.TintText(panel, theme, role)
+    theme = MMDVMDNPC.UITheme(theme)
+    if not theme.light or not IsValid(panel) then return panel end
+    local color = theme[role or "text"] or theme.text
+    if panel.SetTextColor then panel:SetTextColor(color) end
+    if IsValid(panel.Label) and panel.Label.SetTextColor then panel.Label:SetTextColor(color) end
+    return panel
+end
+
+-- A light theme's flat rounded button: style is primary, success, danger or
+-- secondary; button.Selected marks the shown section. The window theme keeps
+-- Derma's button.
+function MMDVMDNPC.StyleButton(button, theme, style)
+    theme = MMDVMDNPC.UITheme(theme)
+    if not theme.light or not IsValid(button) then return button end
+    button.MMDVMDNPCStyle = style or "secondary"
+    button.Paint = function(self, w, h)
+        local fill = theme.buttons[self.MMDVMDNPCStyle] or theme.buttons.secondary
+        if self.Selected then
+            draw.RoundedBox(4, 0, 0, w, h, theme.accent)
+            self:SetTextColor(theme.buttons.primary[3])
+        elseif not self:IsEnabled() then
+            draw.RoundedBox(4, 0, 0, w, h, theme.disabled[1])
+            self:SetTextColor(theme.disabled[2])
+        else
+            draw.RoundedBox(4, 0, 0, w, h, self:IsHovered() and fill[2] or fill[1])
+            self:SetTextColor(fill[3])
+        end
+    end
+    return button
+end
+
 CreateClientConVar("mmd_vmd_npc_show_halos", "1", true, false, "ON/OFF NPC's halos") -- ADDED
 
 
@@ -123,6 +209,10 @@ CreateClientConVar("mmd_vmd_npc_build_frames_per_batch", tostring(MMDVMDNPC.Defa
 CreateClientConVar("mmd_vmd_npc_playback_hz", tostring(MMDVMDNPC.DefaultPlaybackHz or 120), true, false, L("mmd_vmd_npc.ui.playback_updates_per_second"))
 CreateClientConVar("mmd_vmd_npc_hide_hud", "1", true, false, L("mmd_vmd_npc.ui.hide_hud"))
 CreateClientConVar("mmd_vmd_npc_hide_hud_key", "0", true, false, "Key code that toggles hiding the HUD during camera motion")
+-- The user's request of 2026-11-24 (the native loader's ADR 0264): the player's own key that hides the motion and
+-- camera debug windows or shows them again (0: none; the context menu's key still shows them).
+local debugWindowsKeyVar = CreateClientConVar("mmd_vmd_npc_debug_panels_key", "0", true, false,
+    "Key code that hides the motion and camera debug windows or shows them again")
 CreateClientConVar("mmd_vmd_npc_flex_scale_all", "1", true, false, L("mmd_vmd_npc.debug.flex_scale_all"))
 CreateClientConVar("mmd_vmd_npc_flex_scale_eye", "1", true, false, L("mmd_vmd_npc.debug.flex_scale_eye"))
 CreateClientConVar("mmd_vmd_npc_flex_scale_brow", "1", true, false, L("mmd_vmd_npc.debug.flex_scale_brow"))
@@ -166,6 +256,23 @@ end
 
 function MMDVMDNPC.RequestMotionDetails()
     request_motion_details()
+end
+
+-- Only the built flags (which motions are built for the selected actor): what a selection, an
+-- assignment or a build changes. These asked for the whole details before, whose walk and stream and
+-- the list rebuilds after them stalled the game twice per click (the user's report of 2026-11-14).
+local function request_built_flags()
+    net.Start("mmdvmd_built_flags_request")
+        local options = selected_options and selected_options() or {}
+        net.WriteBool(options.disableArmTwist == true)
+        net.WriteBool(options.disableHandTwist == true)
+        net.WriteBool(options.disableEyes == true)
+        net.WriteBool(options.disableSpinePelvisCorrection == true)
+    net.SendToServer()
+end
+
+function MMDVMDNPC.RequestBuiltFlags()
+    request_built_flags()
 end
 
 function MMDVMDNPC.RequestPauseStatus()
@@ -399,6 +506,14 @@ function MMDVMDNPC.RequestDeleteSelectedMotion(motionID)
     net.SendToServer()
 end
 
+local function same_list(a, b)
+    if not istable(a) or not istable(b) or #a ~= #b then return false end
+    for i = 1, #a do
+        if a[i] ~= b[i] then return false end
+    end
+    return true
+end
+
 net.Receive("mmdvmd_list_response", function()
     local count = net.ReadUInt(16)
     local list = {}
@@ -406,10 +521,17 @@ net.Receive("mmdvmd_list_response", function()
         list[#list + 1] = net.ReadString()
     end
 
+    local previous = MMDVMDNPC.ClientMotions
     MMDVMDNPC.ClientMotions = list
-    hook.Run("MMDVMDNPCMotionListUpdated", list)
-    request_motion_details()
+    local changed = not same_list(previous, list)
+    if changed then hook.Run("MMDVMDNPCMotionListUpdated", list) end
+    -- The details only when the list changed: the windows that ask for the list ask for the details
+    -- themselves, and a second walk of every motion followed each of those before.
+    if changed or #(MMDVMDNPC.MotionDetailsOrdered or {}) == 0 then request_motion_details() end
 
+    -- Hundreds of lines on every refresh: printed for the console command only.
+    if not MMDVMDNPC.PrintNextMotionList then return end
+    MMDVMDNPC.PrintNextMotionList = nil
     if count == 0 then
         print("[MMD VMD] " .. L("mmd_vmd_npc.console.no_motions"))
     else
@@ -473,6 +595,41 @@ net.Receive("mmdvmd_motion_details_response", function()
     MMDVMDNPC.MotionDetailsOrdered = ordered
     hook.Run("MMDVMDNPCMotionDetailsUpdated", ordered, details)
 end)
+
+-- The built flags for the selected actor (request_built_flags): set on the details already here; the
+-- details hook runs only when one changed, with "built" as its third argument (the lists then update
+-- their Built cells instead of being rebuilt).
+net.Receive("mmdvmd_built_flags", function()
+    local model = net.ReadString()
+    local truncated = net.ReadBool()
+    local count = net.ReadUInt(16)
+    local built = {}
+    for _ = 1, count do built[net.ReadString()] = true end
+    if truncated then
+        request_motion_details()
+        return
+    end
+    MMDVMDNPC.BuiltFlags = { model = model, ids = built }
+    local changed = false
+    for _, meta in ipairs(MMDVMDNPC.MotionDetailsOrdered or {}) do
+        local value = built[tostring(meta.id or "")] == true
+        if meta.built ~= value then
+            meta.built = value
+            changed = true
+        end
+    end
+    if changed then
+        hook.Run("MMDVMDNPCMotionDetailsUpdated", MMDVMDNPC.MotionDetailsOrdered, MMDVMDNPC.MotionDetails, "built")
+    end
+end)
+
+-- The options name the built files: a change asks for the flags again.
+for _, name in ipairs({ "mmd_vmd_npc_disable_armtwist", "mmd_vmd_npc_disable_handtwist", "mmd_vmd_npc_disable_eyes",
+    "mmd_vmd_npc_disable_spine_pelvis_correction" }) do
+    if cvars and cvars.AddChangeCallback then
+        cvars.AddChangeCallback(name, function() request_built_flags() end, "MMDVMDNPCBuiltFlags")
+    end
+end
 
 -- The distinct categories present in the current details, for filter dropdowns:
 -- User Import first, authored addon categories alphabetical, addon-other last.
@@ -1110,10 +1267,16 @@ end
 -- orientation.
 local ARM_STANDARD_DOWN_DEG = 37.42
 local ARM_CORRECTION_DEADBAND_DEG = 3.5
+-- An arm within this of straight down has no reliable sweep of its own: stock HL2 citizens hang
+-- theirs 10 to 13 degrees from vertical, pointing anywhere from 100 to 139 degrees off forward.
+-- Such an arm is raised to the side along the ValveBiped player reference's sweep instead, 94.17
+-- degrees from forward (models/player/*.mdl, measured in the game).
+local ARM_VERTICAL_LIMIT_DEG = 20
+local ARM_STANDARD_SWEEP_DEG = 94.17
 
 local ARM_CORRECTION_BONES = {
-    { upper = "ValveBiped.Bip01_L_UpperArm", lower = "ValveBiped.Bip01_L_Forearm" },
-    { upper = "ValveBiped.Bip01_R_UpperArm", lower = "ValveBiped.Bip01_R_Forearm" },
+    { upper = "ValveBiped.Bip01_L_UpperArm", lower = "ValveBiped.Bip01_L_Forearm", side = 1 },
+    { upper = "ValveBiped.Bip01_R_UpperArm", lower = "ValveBiped.Bip01_R_Forearm", side = -1 },
 }
 
 -- Must run while the entity is posed at its reference sequence with all bone
@@ -1136,6 +1299,10 @@ local function arm_reference_corrections(ent)
                 if math.abs(downDeg - ARM_STANDARD_DOWN_DEG) > ARM_CORRECTION_DEADBAND_DEG then
                     -- Same azimuth, re-inclined to the standard A-pose angle.
                     local horizontal = Vector(dir.x, dir.y, 0)
+                    if 90 - downDeg < ARM_VERTICAL_LIMIT_DEG then
+                        local sweep = math.rad(ARM_STANDARD_SWEEP_DEG * pair.side)
+                        horizontal = Vector(math.cos(sweep), math.sin(sweep), 0)
+                    end
                     if horizontal:LengthSqr() > 0.000001 then
                         horizontal:Normalize()
                         local rad = math.rad(ARM_STANDARD_DOWN_DEG)
@@ -1216,7 +1383,7 @@ local function send_debug_pose(ent, packed, flexPacked)
         end
         net.WriteUInt(math.min(#flexPacked, 4096), 16)
         for i = 1, math.min(#flexPacked, 4096) do
-            net.WriteInt(flexPacked[i].flexID, 16)
+            net.WriteInt(flexPacked[i].flexID, 32)
             net.WriteFloat(flexPacked[i].weight)
         end
     net.SendToServer()
@@ -1332,11 +1499,13 @@ local function build_dummy_for_model(model, target)
     if model == "" then return nil end
 
     local dummy = MMDVMDNPC.BuildDummy
+    local fresh = false
     if not IsValid(dummy) or dummy:GetModel() ~= model then
         destroy_build_dummy()
         begin_build_dummy_cvar_suppression()
         dummy = ClientsideModel(model, RENDERGROUP_OTHER)
         MMDVMDNPC.BuildDummy = dummy
+        fresh = true
     end
     if not IsValid(dummy) then return nil end
 
@@ -1346,7 +1515,11 @@ local function build_dummy_for_model(model, target)
     if dummy.DrawShadow then dummy:DrawShadow(false) end
     if dummy.SetRenderMode then dummy:SetRenderMode(RENDERMODE_TRANSALPHA) end
     if dummy.SetColor then dummy:SetColor(Color(255, 255, 255, 0)) end
-    setup_bones_now(dummy)
+    -- A new client-side copy keeps the pose of its first bone set-up for a while, whatever sequence it
+    -- is given after: a citizen set up at creation still showed its bind pose (arms 40 degrees from
+    -- vertical) a frame after it was posed in its Reference (10.5 degrees), and the build measured that.
+    -- So a new copy's first set-up is in its reference pose.
+    if fresh then force_reference_pose(dummy) else setup_bones_now(dummy) end
     return dummy
 end
 
@@ -2233,12 +2406,15 @@ end
 -- The dancer arrives as an entity index (not an entity handle): a client can
 -- receive the start message before the entity is networked to it (PAS is wider
 -- than PVS), and a handle read then would stay NULL forever. Re-resolving the
--- index lets the source become valid as soon as the entity appears.
+-- index lets the source become valid as soon as the entity appears. Once it has,
+-- the music belongs to that entity alone: Source reuses entity indices, and an
+-- NPC spawned later at the same index must not bring a removed dancer's song back.
 local function audio_source_entity(state)
+    if state.source ~= nil then return IsValid(state.source) and state.source or nil end
     local index = tonumber(state.sourceEntIndex) or 0
     if index <= 0 then return nil end
     local ent = Entity(index)
-    if IsValid(ent) then return ent end
+    if IsValid(ent) then state.source = ent return ent end
     return nil
 end
 
@@ -2351,7 +2527,12 @@ end)
 hook.Add("Think", "MMDVMDNPCAudioFollow", function()
     for token, state in pairs(MMDVMDNPC.AudioChannels or {}) do
         local channel = state.channel
-        if channel and channel.GetState and channel:GetState() == GMOD_CHANNEL_STOPPED then
+        audio_source_entity(state)
+        if state.source ~= nil and not IsValid(state.source) then
+            -- The dancer died or was removed: the song ends with it, also when the
+            -- server's stop never arrives (an older server, a lost message).
+            stop_audio_channel(token)
+        elseif channel and channel.GetState and channel:GetState() == GMOD_CHANNEL_STOPPED then
             -- A "noplay" channel reports STOPPED until its first Play(); a
             -- channel deliberately held back because the playback was paused
             -- before the file finished loading must not be reaped, or the
@@ -3527,9 +3708,6 @@ local function debug_flex_choice_label(row, index)
     local mmd = tostring(row and row.mmd or "")
     local source = tostring(row and row.source or "")
     local label = mmd ~= "" and mmd or source
-    if mmd ~= "" and source ~= "" and mmd ~= source then
-        label = mmd .. " -> " .. source
-    end
     return string.format("%03d  %s", tonumber(index) or 0, label ~= "" and label or "?")
 end
 
@@ -3540,11 +3718,12 @@ local function selected_debug_flex_row(frame)
 end
 
 -- "name #id" for every model flex a motion flex row drives.
-local function flex_targets_text(row)
+local function flex_targets_text(row, ent)
     if not row or not row.resolved then return "" end
     local parts = {}
     for t, flexID in ipairs(flex_row_ids(row)) do
         local name = row.flexNames and row.flexNames[t] or row.resolvedName or ""
+        if IsValid(ent) then name = MMDVMDNPC.ModelFlexLabel(ent, flexID, name) end
         parts[#parts + 1] = tostring(name) .. " #" .. tostring(flexID)
     end
     return table.concat(parts, " + ")
@@ -3579,6 +3758,8 @@ local function refresh_flex_override_controls(frame, flexRows, targetEntIndex)
     frame.UnresolvedMorphCombo:Clear()
     frame.ModelFlexCombo:Clear()
 
+    local ent = targetEntIndex and targetEntIndex > 0 and Entity(targetEntIndex) or nil
+
     local firstMotionFlex
     for index, row in ipairs(flexRows or {}) do
         local label = debug_flex_choice_label(row, index)
@@ -3589,7 +3770,7 @@ local function refresh_flex_override_controls(frame, flexRows, targetEntIndex)
             resolved = row.resolved == true,
             resolvedName = tostring(row.resolvedName or ""),
             flexID = tonumber(row.flexID) or -1,
-            targetsText = flex_targets_text(row),
+            targetsText = flex_targets_text(row, ent),
         }
         firstMotionFlex = firstMotionFlex or label
     end
@@ -3603,13 +3784,12 @@ local function refresh_flex_override_controls(frame, flexRows, targetEntIndex)
         frame.UnresolvedMorphCombo:SetEnabled(false)
     end
 
-    local ent = targetEntIndex and targetEntIndex > 0 and Entity(targetEntIndex) or nil
     local firstFlex
     if IsValid(ent) and ent.GetFlexNum and ent.GetFlexName then
-        for flexID = 0, (ent:GetFlexNum() or 0) - 1 do
-            local flexName = tostring(ent:GetFlexName(flexID) or "")
+        for _, target in ipairs(MMDVMDNPC.ModelFlexList(ent)) do
+            local flexID, flexName = target.id, target.name
             if flexName ~= "" then
-                local label = string.format("%s #%d", flexName, flexID)
+                local label = string.format("%s #%d", MMDVMDNPC.ModelFlexLabel(ent, flexID, flexName), flexID)
                 frame.ModelFlexCombo:AddChoice(label)
                 frame.ModelFlexChoices[label] = flexName
                 firstFlex = firstFlex or label
@@ -3716,6 +3896,12 @@ local function schedule_debug_preview_next(frame, fps)
 
         MMDVMDNPC.OpenDebugMenu(activeFrame.MotionID, nextFrame)
     end)
+end
+
+-- The debug window's timeline knob is held (dragged, or its number typed into).
+local function timeline_held(frame)
+    local slider = IsValid(frame) and frame.Timeline or nil
+    return IsValid(slider) and isfunction(slider.IsEditing) and slider:IsEditing() == true
 end
 
 local function start_debug_preview_playback(frame)
@@ -3968,6 +4154,113 @@ function MMDVMDNPC.OpenCameraDebugPanel(debugFrame)
     end
 end
 
+-- Hiding the debug windows (the user's request of 2026-11-24, the native loader's ADR 0264) -----------------------
+-- The motion debug window and the camera debug panel are hidden, not closed: debug mode stays on (the held pose, the
+-- frame shown, a preview that plays, the camera preview), and hidden windows hold neither the mouse nor the keyboard,
+-- so the player can move, look around and take screenshots. The context menu's key, the player's own key
+-- (mmd_vmd_npc_debug_panels_key), the console command mmdvmd_debug_panels or opening debug mode again from a menu
+-- shows them where they were.
+local function debug_windows()
+    local windows = {}
+    if IsValid(MMDVMDNPC.DebugFrame) then windows[#windows + 1] = MMDVMDNPC.DebugFrame end
+    if IsValid(MMDVMDNPC.CameraDebugPanel) then windows[#windows + 1] = MMDVMDNPC.CameraDebugPanel end
+    return windows
+end
+
+-- The key that shows the windows again, as the notice and the button's tooltip name it: the player's own key, else
+-- the context menu's, else the console command.
+local function debug_windows_key()
+    local code = debugWindowsKeyVar and debugWindowsKeyVar:GetInt() or 0
+    if code > 0 and input and input.GetKeyName then
+        local name = input.GetKeyName(code)
+        if isstring(name) and name ~= "" then return string.upper(name) end
+    end
+    local bound = input and input.LookupBinding and input.LookupBinding("+menu_context")
+    if isstring(bound) and bound ~= "" then return string.upper(bound) end
+    return "mmdvmd_debug_panels"
+end
+
+function MMDVMDNPC.DebugWindowsHidden()
+    if MMDVMDNPC.DebugPanelsHidden == true and #debug_windows() == 0 then MMDVMDNPC.DebugPanelsHidden = false end
+    return MMDVMDNPC.DebugPanelsHidden == true
+end
+
+-- true hides the debug windows, false shows them again; returns whether anything changed.
+function MMDVMDNPC.SetDebugWindowsHidden(hidden)
+    local windows = debug_windows()
+    if hidden then
+        if #windows == 0 or MMDVMDNPC.DebugPanelsHidden == true then return false end
+        for _, window in ipairs(windows) do window:SetVisible(false) end
+        MMDVMDNPC.DebugPanelsHidden = true
+        if notification and notification.AddLegacy then
+            notification.AddLegacy(LF("mmd_vmd_npc.debug.panels_hidden_fmt", debug_windows_key()), NOTIFY_HINT or 3, 6)
+        end
+        return true
+    end
+    if MMDVMDNPC.DebugPanelsHidden ~= true then return false end
+    MMDVMDNPC.DebugPanelsHidden = false
+    for _, window in ipairs(windows) do window:SetVisible(true) end
+    -- The camera panel is a plain window beside the debug window, which takes the mouse and keyboard again.
+    if IsValid(MMDVMDNPC.DebugFrame) then MMDVMDNPC.DebugFrame:MakePopup() end
+    return true
+end
+
+function MMDVMDNPC.ToggleDebugWindows()
+    return MMDVMDNPC.SetDebugWindowsHidden(not MMDVMDNPC.DebugWindowsHidden())
+end
+
+-- Debug mode opened from a menu or the console shows hidden windows again; the window's own buttons, its timeline
+-- and a playing preview go through OpenDebugMenu alone and leave them as they are.
+function MMDVMDNPC.ShowDebugMenu(motionID, vmdFrame)
+    MMDVMDNPC.SetDebugWindowsHidden(false)
+    MMDVMDNPC.OpenDebugMenu(motionID, vmdFrame)
+end
+
+-- The context menu's key brings hidden windows back (Sandbox and the gamemodes derived from it).
+hook.Add("OnContextMenuOpen", "MMDVMDNPCDebugWindows", function()
+    if MMDVMDNPC.DebugWindowsHidden() then MMDVMDNPC.SetDebugWindowsHidden(false) end
+end)
+
+-- The player's own key hides the windows or shows them again: not while typing (a text field, the chat) or in the
+-- game's menu. input.WasKeyPressed works only in Move hooks, so Think detects the press itself.
+local debugWindowsKeyWasDown = false
+hook.Add("Think", "MMDVMDNPCDebugWindowsKey", function()
+    local key = debugWindowsKeyVar and debugWindowsKeyVar:GetInt() or 0
+    if key <= 0 then
+        debugWindowsKeyWasDown = false
+        return
+    end
+    local down
+    if MOUSE_FIRST and key >= MOUSE_FIRST then
+        down = input.IsMouseDown and input.IsMouseDown(key) or false
+    else
+        down = input.IsKeyDown and input.IsKeyDown(key) or false
+    end
+    if down and not debugWindowsKeyWasDown and (MMDVMDNPC.DebugWindowsHidden() or #debug_windows() > 0) then
+        local focus = vgui.GetKeyboardFocus and vgui.GetKeyboardFocus()
+        local typing = (IsValid(focus) and isfunction(focus.GetClassName) and focus:GetClassName() == "TextEntry")
+            or (gui.IsGameUIVisible and gui.IsGameUIVisible())
+        if not typing then
+            local ply = LocalPlayer()
+            typing = IsValid(ply) and ply.IsTyping and ply:IsTyping() or false
+        end
+        if not typing then MMDVMDNPC.ToggleDebugWindows() end
+    end
+    debugWindowsKeyWasDown = down == true
+end)
+
+-- mmdvmd_debug_panels hides the debug windows or shows them again; 0 hides them, 1 shows them.
+concommand.Add("mmdvmd_debug_panels", function(_, _, args)
+    local wanted = args and args[1]
+    if wanted == "0" then
+        MMDVMDNPC.SetDebugWindowsHidden(true)
+    elseif wanted == "1" then
+        MMDVMDNPC.SetDebugWindowsHidden(false)
+    else
+        MMDVMDNPC.ToggleDebugWindows()
+    end
+end)
+
 function MMDVMDNPC.OpenDebugMenu(motionID, vmdFrame)
     motionID = tostring(motionID or "")
     if motionID == "" then return end
@@ -3979,6 +4272,8 @@ function MMDVMDNPC.OpenDebugMenu(motionID, vmdFrame)
     if not IsValid(frame) then
         frame = vgui.Create("DFrame")
         MMDVMDNPC.DebugFrame = frame
+        -- A new window is shown (ADR 0264).
+        MMDVMDNPC.DebugPanelsHidden = false
         local screenW = ScrW and ScrW() or 1280
         local screenH = ScrH and ScrH() or 720
         local menuScale = MMDVMDNPC.MenuScale()
@@ -3991,6 +4286,7 @@ function MMDVMDNPC.OpenDebugMenu(motionID, vmdFrame)
             -- No more debug frames wanted: an in-flight response arriving
             -- after this must not silently reopen the window.
             MMDVMDNPC.DebugMenuWanted = false
+            MMDVMDNPC.DebugPanelsHidden = false
             -- Tell the server so it drops the held flex pose and restores the
             -- target's clean reference state (unless a dance is playing).
             net.Start("mmdvmd_debug_close")
@@ -4038,7 +4334,7 @@ function MMDVMDNPC.OpenDebugMenu(motionID, vmdFrame)
         frame.FlexRows.OnRowSelected = function(_, _, line)
             if not IsValid(frame.UnresolvedMorphCombo) or not line then return end
             local mmd = line:GetColumnText(1)
-            local source = line:GetColumnText(2)
+            local source = line.MMDVMDSource or line:GetColumnText(2)
             for label, row in pairs(frame.UnresolvedFlexChoices or {}) do
                 if row.mmd == mmd and row.source == source then
                     frame.UnresolvedMorphCombo:SetValue(label)
@@ -4270,12 +4566,69 @@ function MMDVMDNPC.OpenDebugMenu(motionID, vmdFrame)
             MMDVMDNPC.OpenDebugMenu(frame.MotionID, frame.NextFrame or frame.ActiveFrame or 0)
         end
 
+        -- ADR 0264: both debug windows out of the way, debug mode kept (to move and take screenshots).
+        frame.HideWindows = vgui.Create("DButton", controls)
+        frame.HideWindows:Dock(RIGHT)
+        frame.HideWindows:DockMargin(0, 0, 6, 0)
+        frame.HideWindows:SetText(L("mmd_vmd_npc.debug.hide_panels"))
+        surface.SetFont(frame.HideWindows:GetFont() or "DermaDefault")
+        frame.HideWindows:SetWide(math.max(110, (surface.GetTextSize(L("mmd_vmd_npc.debug.hide_panels"))) + 24))
+        frame.HideWindows.DoClick = function()
+            MMDVMDNPC.SetDebugWindowsHidden(true)
+        end
+
         frame.Refresh = vgui.Create("DButton", controls)
         frame.Refresh:Dock(FILL)
         frame.Refresh:SetText(L("mmd_vmd_npc.debug.refresh"))
         frame.Refresh.DoClick = function()
             MMDVMDNPC.OpenDebugMenu(frame.MotionID, frame.ActiveFrame or 0)
         end
+
+        -- The timeline (the user's request of 2026-11-14): a slider across the window, above the
+        -- buttons, from the motion's first frame to its last; dragging it previews each frame on the
+        -- selected actor. Requests go out at most every 50 ms, the latest frame last; the server
+        -- answers ten a second and always ends on the last frame asked for.
+        local timeline = vgui.Create("DPanel", frame)
+        timeline:Dock(BOTTOM)
+        timeline:SetTall(math.floor(34 * MMDVMDNPC.MenuScale()))
+        timeline:DockPadding(8, 2, 8, 2)
+        timeline:SetPaintBackground(false)
+        frame.Timeline = vgui.Create("DNumSlider", timeline)
+        frame.Timeline:Dock(FILL)
+        frame.Timeline:SetText(L("mmd_vmd_npc.debug.progress"))
+        frame.Timeline:SetTooltip(L("mmd_vmd_npc.debug.progress_tip"))
+        frame.Timeline:SetDecimals(0)
+        frame.Timeline:SetMinMax(0, 1)
+        frame.Timeline:SetValue(0)
+        -- A long bar: the label keeps a fixed width instead of DNumSlider's 40 % of the row.
+        local timelineLabel = math.floor(110 * MMDVMDNPC.MenuScale())
+        local timelineLayout = frame.Timeline.PerformLayout
+        frame.Timeline.PerformLayout = function(slider, w, h)
+            if timelineLayout then timelineLayout(slider, w, h) end
+            if IsValid(slider.Label) then slider.Label:SetWide(timelineLabel) end
+        end
+        frame.Timeline.OnValueChanged = function(_, value)
+            if frame.TimelineSuppress then return end
+            frame.TimelineWanted = math.floor((tonumber(value) or 0) + 0.5)
+            set_debug_preview_playing(frame, false)
+            if timer.Exists("MMDVMDNPCDebugScrub") then return end
+            timer.Create("MMDVMDNPCDebugScrub", 0.05, 1, function()
+                if IsValid(frame) and frame.TimelineWanted and frame.MotionID then
+                    MMDVMDNPC.OpenDebugMenu(frame.MotionID, frame.TimelineWanted)
+                end
+            end)
+        end
+        -- The bone and flex lists are rebuilt once the knob is let go (each rebuild is hundreds of
+        -- rows: ten a second while dragging made the drag itself stutter).
+        local frameThink = frame.Think
+        frame.Think = function(self)
+            if frameThink then frameThink(self) end
+            if self.DebugRowsStale and not timeline_held(self) and self.FillDebugRows then
+                self.DebugRowsStale = nil
+                self.FillDebugRows()
+            end
+        end
+        style_debug_label(frame.Timeline)
 
         -- Light text on the dark body painted above (Derma's default label
         -- colour is near-invisible on it).
@@ -4296,6 +4649,10 @@ function MMDVMDNPC.OpenDebugMenu(motionID, vmdFrame)
     frame.MotionID = motionID
     frame.RequestedFrame = vmdFrame
     frame:SetTitle(LF("mmd_vmd_npc.debug.title_fmt", motionID))
+    -- The key the tooltip names follows the player's settings (ADR 0264).
+    if IsValid(frame.HideWindows) then
+        frame.HideWindows:SetTooltip(LF("mmd_vmd_npc.debug.hide_panels_tip_fmt", debug_windows_key()))
+    end
     request_debug(motionID, vmdFrame)
 end
 
@@ -4341,12 +4698,12 @@ local function read_frame_payload()
             source = net.ReadString(),
             resolvedName = net.ReadString(),
             weight = net.ReadFloat(),
-            flexID = net.ReadInt(16),
+            flexID = net.ReadInt(32),
             resolved = net.ReadBool(),
         }
         row.flexIDs, row.flexNames = {}, {}
         for t = 1, net.ReadUInt(8) do
-            row.flexIDs[t] = net.ReadInt(16)
+            row.flexIDs[t] = net.ReadInt(32)
             row.flexNames[t] = net.ReadString()
         end
         flexRows[i] = row
@@ -4405,6 +4762,17 @@ net.Receive("mmdvmd_debug_response", function()
         frame.FrameEntry:SetValue(tostring(activeFrame))
     end
 
+    -- The timeline follows the frame shown, except while its knob is held.
+    if IsValid(frame.Timeline) then
+        frame.TimelineSuppress = true
+        local last = math.max(startFrame + 1, endFrame)
+        if frame.Timeline:GetMin() ~= startFrame or frame.Timeline:GetMax() ~= last then
+            frame.Timeline:SetMinMax(startFrame, last)
+        end
+        if not timeline_held(frame) then frame.Timeline:SetValue(math.max(startFrame, activeFrame)) end
+        frame.TimelineSuppress = false
+    end
+
     rebuild_debug_preview(rows, flexRows, targetEntIndex, true)
 
     local referenceText = ""
@@ -4431,47 +4799,66 @@ net.Receive("mmdvmd_debug_response", function()
         (targetEntIndex > 0 and LF("mmd_vmd_npc.debug.preview_entity_fmt", tostring(targetEntIndex)) or "") .. referenceText
     ))
 
-    frame.Rows:Clear()
-    for _, row in ipairs(rows) do
-        style_debug_list_line(frame.Rows:AddLine(
-            row.mmd,
-            row.source,
-            row.role,
-            fmt_num(row.x),
-            fmt_num(row.y),
-            fmt_num(row.z),
-            fmt_vec(row.px, row.py, row.pz),
-            row.disabled and "disabled"
-                or (row.resolved and fmt_angle(row.p, row.localYaw, row.r) or "unresolved")
-        ))
-    end
-
-    if IsValid(frame.FlexRows) then
-        -- Preserve the scroll position across the rebuild: Clear() snaps the
-        -- list back to the top, so the row a mapping click just changed (often
-        -- deep in the 37-row list) scrolled out of view — making the change
-        -- invisible and the buttons look dead.
-        local flexScrollBar = frame.FlexRows.VBar
-        local flexScroll = IsValid(flexScrollBar) and flexScrollBar:GetScroll() or 0
-        frame.FlexRows:Clear()
-        for _, row in ipairs(flexRows) do
-            style_debug_list_line(frame.FlexRows:AddLine(
+    local function fill_rows()
+        if not IsValid(frame) or not IsValid(frame.Rows) then return end
+        frame.Rows:Clear()
+        for _, row in ipairs(rows) do
+            style_debug_list_line(frame.Rows:AddLine(
                 row.mmd,
                 row.source,
-                fmt_num(row.weight),
-                fmt_num(row.scaledWeight ~= nil and row.scaledWeight or scaled_flex_weight(row)),
-                row.resolved and flex_targets_text(row) or "unresolved"
+                row.role,
+                fmt_num(row.x),
+                fmt_num(row.y),
+                fmt_num(row.z),
+                fmt_vec(row.px, row.py, row.pz),
+                row.disabled and "disabled"
+                    or (row.resolved and fmt_angle(row.p, row.localYaw, row.r) or "unresolved")
             ))
         end
-        if IsValid(flexScrollBar) and flexScroll > 0 then
-            timer.Simple(0, function()
-                if IsValid(frame) and IsValid(flexScrollBar) then
-                    flexScrollBar:SetScroll(flexScroll)
+
+        if IsValid(frame.FlexRows) then
+            -- Preserve the scroll position across the rebuild: Clear() snaps the
+            -- list back to the top, so the row a mapping click just changed (often
+            -- deep in the 37-row list) scrolled out of view — making the change
+            -- invisible and the buttons look dead.
+            local flexScrollBar = frame.FlexRows.VBar
+            local flexScroll = IsValid(flexScrollBar) and flexScrollBar:GetScroll() or 0
+            frame.FlexRows:Clear()
+            for _, row in ipairs(flexRows) do
+                local assigned = {}
+                local target = targetEntIndex and Entity(targetEntIndex)
+                for t, id in ipairs(flex_row_ids(row)) do
+                    if row.resolved then assigned[#assigned + 1] = MMDVMDNPC.ModelFlexLabel(target, id, row.flexNames and row.flexNames[t] or row.resolvedName) end
                 end
-            end)
+                local line = frame.FlexRows:AddLine(
+                    row.mmd,
+                    table.concat(assigned, " + "),
+                    fmt_num(row.weight),
+                    fmt_num(row.scaledWeight ~= nil and row.scaledWeight or scaled_flex_weight(row)),
+                    row.resolved and flex_targets_text(row, targetEntIndex and Entity(targetEntIndex)) or "unresolved"
+                )
+                line.MMDVMDSource = row.source
+                style_debug_list_line(line)
+            end
+            if IsValid(flexScrollBar) and flexScroll > 0 then
+                timer.Simple(0, function()
+                    if IsValid(frame) and IsValid(flexScrollBar) then
+                        flexScrollBar:SetScroll(flexScroll)
+                    end
+                end)
+            end
         end
+        refresh_flex_override_controls(frame, flexRows, targetEntIndex)
     end
-    refresh_flex_override_controls(frame, flexRows, targetEntIndex)
+    -- While the timeline's knob is held only the pose and the summary follow; the lists catch up when
+    -- it is let go (frame.Think).
+    frame.FillDebugRows = fill_rows
+    if timeline_held(frame) then
+        frame.DebugRowsStale = true
+    else
+        frame.DebugRowsStale = nil
+        fill_rows()
+    end
 
     frame.Prev:SetEnabled(activeFrame > DEBUG_REFERENCE_FRAME)
     frame.Next:SetEnabled(activeFrame < endFrame)
@@ -4546,13 +4933,13 @@ net.Receive("mmdvmd_build_plan", function()
             source = net.ReadString(),
             resolvedName = net.ReadString(),
             resolved = net.ReadBool(),
-            flexID = net.ReadInt(16),
+            flexID = net.ReadInt(32),
         }
         track.animated = net.ReadBool()
         if not track.animated then track.cw = net.ReadFloat() end
         track.flexIDs, track.flexNames = {}, {}
         for t = 1, net.ReadUInt(8) do
-            track.flexIDs[t] = net.ReadInt(16)
+            track.flexIDs[t] = net.ReadInt(32)
             track.flexNames[t] = net.ReadString()
         end
         flexTracks[i] = track
@@ -4694,7 +5081,7 @@ do
         for j = 1, boneCount do
             if hasPos[j] then posCount = posCount + 1 end
         end
-        local headerBits = 32 + 32 + 8 + 16 + boneCount * 17 + 16 + flexCount * 16
+        local headerBits = 32 + 32 + 8 + 16 + boneCount * 17 + 16 + flexCount * 32
         local layoutFrameBits = 1 + boneCount * NET_ANGLE_MAX_BITS + posCount * 96 + flexCount * 32
 
         local index = 1
@@ -4704,7 +5091,7 @@ do
             while last < count do
                 local frame = frames[last + 1]
                 local frameBits = matches[last + 1] and layoutFrameBits
-                    or (1 + 16 + #frame.bones * (16 + NET_ANGLE_MAX_BITS + 96) + 16 + #frame.flexes * 48)
+                    or (1 + 16 + #frame.bones * (16 + NET_ANGLE_MAX_BITS + 96) + 16 + #frame.flexes * 64)
                 if last >= index and bits + frameBits > BUILD_RESULT_BUDGET_BITS then break end
                 bits = bits + frameBits
                 last = last + 1
@@ -4721,7 +5108,7 @@ do
                 end
                 net.WriteUInt(flexCount, 16)
                 for j = 1, flexCount do
-                    net.WriteInt(layoutFlexes[j][1], 16)
+                    net.WriteInt(layoutFlexes[j][1], 32)
                 end
                 for i = index, last do
                     local frame = frames[i]
@@ -4754,7 +5141,7 @@ do
                         local m = math.min(#flexes, 4096)
                         net.WriteUInt(m, 16)
                         for j = 1, m do
-                            net.WriteInt(flexes[j][1], 16)
+                            net.WriteInt(flexes[j][1], 32)
                             net.WriteFloat(flexes[j][2])
                         end
                     end
@@ -4835,7 +5222,8 @@ net.Receive("mmdvmd_target_status", function()
         message = message,
     }
     hook.Run("MMDVMDNPCTargetStatusUpdated", MMDVMDNPC.TargetStatus)
-    request_motion_details()
+    -- The selected actor decides which motions are built; nothing else in the details changes.
+    request_built_flags()
 end)
 
 net.Receive("mmdvmd_assignment_status", function()
@@ -4874,8 +5262,8 @@ net.Receive("mmdvmd_assignment_status", function()
         order = order,
         byEnt = byEnt,
     }
+    -- Each row carries its own build status; the motion details do not change with assignments.
     hook.Run("MMDVMDNPCAssignmentStatusUpdated", MMDVMDNPC.AssignedActors)
-    request_motion_details()
 end)
 
 net.Receive("mmdvmd_build_done", function()
@@ -4932,7 +5320,7 @@ net.Receive("mmdvmd_build_done", function()
         message = message,
         progress = ok and 1 or 0,
     })
-    request_motion_details()
+    request_built_flags()
     play_ui_cue(ok and "success" or "blocked")
     print("[MMD VMD] " .. (ok and LF("mmd_vmd_npc.console.build_success_fmt", path) or LF("mmd_vmd_npc.console.build_failed_fmt", message)))
 end)
@@ -5098,7 +5486,7 @@ net.Receive("mmdvmd_clear_built_done", function()
         removed = removed,
     }
     hook.Run("MMDVMDNPCBuildStatusUpdated", MMDVMDNPC.BuildStatus)
-    request_motion_details()
+    request_built_flags()
     play_ui_cue(ok and "success" or "blocked")
     print("[MMD VMD] " .. message)
 end)
@@ -5178,7 +5566,14 @@ net.Receive("mmdvmd_delete_motion_done", function()
     ))
 end)
 
+-- GitHub issue 31: debug mode's Hide windows leaves nothing of the player's on the screen, so the build bar, the
+-- actors' outlines and the tags above them are hidden with the windows and come back with them (ADR 0372).
+local function debug_overlays_hidden()
+    return MMDVMDNPC.DebugWindowsHidden ~= nil and MMDVMDNPC.DebugWindowsHidden() == true
+end
+
 hook.Add("HUDPaint", "MMDVMDNPCBuildProgressHUD", function()
+    if debug_overlays_hidden() then return end
     local status = MMDVMDNPC.BuildStatus or {}
     if status.status ~= "building" and status.status ~= "queued" and status.status ~= "countdown" then return end
 
@@ -5204,7 +5599,7 @@ end)
 
 hook.Add("PreDrawHalos", "MMDVMDNPCAssignedActorHalos", function()
     if not halo or not halo.Add then return end
-    if GetConVar("mmd_vmd_npc_show_halos"):GetInt() == 0 then return end 
+    if GetConVar("mmd_vmd_npc_show_halos"):GetInt() == 0 or debug_overlays_hidden() then return end
     local assignments = MMDVMDNPC.AssignedActors or {}
     local first = {}
     local selected = {}
@@ -5244,7 +5639,7 @@ end
 
 hook.Add("PostDrawTranslucentRenderables", "MMDVMDNPCAssignedActorLabels", function()
     local assignments = MMDVMDNPC.AssignedActors or {}
-    if not assignments.order or #assignments.order <= 0 then return end
+    if not assignments.order or #assignments.order <= 0 or debug_overlays_hidden() then return end
 
     local eyeAng = EyeAngles()
     local ang = Angle(0, eyeAng.y - 90, 90)
@@ -5269,21 +5664,68 @@ end)
 net.Receive("mmdvmd_debug_open", function()
     local motionID = net.ReadString()
     local requestedFrame = net.ReadInt(32)
-    MMDVMDNPC.OpenDebugMenu(motionID, requestedFrame)
+    -- Asked for by the player: hidden debug windows come back (ADR 0264).
+    MMDVMDNPC.ShowDebugMenu(motionID, requestedFrame)
 end)
 
-local function open_motion_browser()
-    local frame = vgui.Create("DFrame")
-    frame:SetTitle(L("mmd_vmd_npc.manager.title"))
+-- Height of a panel stacked from TOP-docked children (and its padding).
+local function stacked_height(panel)
+    local _, top, _, bottom = panel:GetDockPadding()
+    local total = top + bottom
+    for _, child in ipairs(panel:GetChildren()) do
+        if child:IsVisible() then
+            local _, marginTop, _, marginBottom = child:GetDockMargin()
+            total = total + child:GetTall() + marginTop + marginBottom
+        end
+    end
+    return total
+end
+
+-- Buttons sharing a row in equal parts.
+local function button_row(parent, buttons, height, gap)
+    local row = vgui.Create("DPanel", parent)
+    row:Dock(TOP)
+    row:SetTall(height)
+    row:SetPaintBackground(false)
+    for _, button in ipairs(buttons) do button:SetParent(row) end
+    row.PerformLayout = function(_, w, h)
+        local shown = {}
+        for _, button in ipairs(buttons) do
+            if IsValid(button) and button:IsVisible() then shown[#shown + 1] = button end
+        end
+        local count = #shown
+        if count == 0 then return end
+        local width = math.floor((w - gap * (count - 1)) / count)
+        for index, button in ipairs(shown) do
+            local x = (index - 1) * (width + gap)
+            button:SetPos(x, 0)
+            button:SetSize(index == count and (w - x) or width, h)
+        end
+    end
+    return row
+end
+
+-- The Motion Manager: the motion library with its music and playback
+-- controls. BuildMotionManager builds it into parent, for the window below
+-- (mmdvmd_menu) or a host such as the RTX package's spawn-menu tab, and
+-- returns the panel it added. opts:
+--   theme    "window" (the default: Derma's look) or "light" (UIThemes)
+--   columns  true: the search, categories, list and list actions on the
+--            left; the selected motion's details, music and playback settings
+--            above its build and play actions on the right
+function MMDVMDNPC.BuildMotionManager(parent, opts)
+    opts = opts or {}
+    local theme = MMDVMDNPC.UITheme(opts.theme)
+    local columnsMode = opts.columns == true
     local menuScale = MMDVMDNPC.MenuScale()
-    local frameWidth = math.Clamp(math.floor(1180 * menuScale), 640, ScrW() - 40)
-    local frameHeight = math.Clamp(math.floor(760 * menuScale), 460, ScrH() - 40)
-    frame:SetSize(frameWidth, frameHeight)
-    if frame.SetSizable then frame:SetSizable(true) end
-    if frame.SetMinWidth then frame:SetMinWidth(math.min(980, frameWidth)) end
-    if frame.SetMinHeight then frame:SetMinHeight(math.min(660, frameHeight)) end
-    frame:Center()
-    frame:MakePopup()
+    local function S(value) return math.floor(value * menuScale + 0.5) end
+    local function tint(panel, role) return MMDVMDNPC.TintText(panel, theme, role) end
+    local function styled(button, style) return MMDVMDNPC.StyleButton(button, theme, style) end
+
+    local root = vgui.Create("DPanel", parent)
+    root:Dock(FILL)
+    root:SetPaintBackground(false)
+    root.MMDVMDNPCMotionManager = true
 
     -- Category filter state persists across opens (cookie, not convar, to keep
     -- the console namespace clean). "" = all categories.
@@ -5291,15 +5733,45 @@ local function open_motion_browser()
     local schedule_populate   -- coalesced populate; assigned below
     local rebuild_category_combo
 
-    local top = vgui.Create("DPanel", frame)
+    -- The window stacks everything around the list. Columns put the list side
+    -- on the left and the selected motion's side on the right: its settings
+    -- scroll above the build and play actions, which stay in view.
+    local left, right, settings
+    if columnsMode then
+        left = vgui.Create("DPanel", root)
+        left:Dock(LEFT)
+        left:SetPaintBackground(false)
+        right = vgui.Create("DPanel", root)
+        right:Dock(FILL)
+        right:SetZPos(100)
+        right:SetPaintBackground(false)
+        right:DockMargin(S(16), 0, 0, 0)
+        root.PerformLayout = function(_, w)
+            local width = math.Clamp(math.floor(w * 0.46), math.min(S(380), w), math.max(S(380), math.floor(w * 0.6)))
+            if math.abs(left:GetWide() - width) > 1 then left:SetWide(width) end
+        end
+    end
+    local listSide = left or root
+
+    local search
+    if columnsMode then
+        search = vgui.Create("DTextEntry", left)
+        search:Dock(TOP)
+        search:SetTall(S(32))
+        search:DockMargin(0, 0, 0, S(8))
+    end
+
+    local top = vgui.Create("DPanel", listSide)
     top:Dock(TOP)
-    top:SetTall(48)
+    top:SetTall(columnsMode and S(32) or 48)
+    if theme.light then top:SetPaintBackground(false) end
 
     local refresh = vgui.Create("DButton", top)
     refresh:Dock(RIGHT)
     refresh:SetZPos(1)
-    refresh:DockMargin(8, 8, 0, 8)
+    if columnsMode then refresh:DockMargin(S(8), 0, 0, 0) else refresh:DockMargin(8, 8, 0, 8) end
     style_manager_button(refresh, 150)
+    styled(refresh)
     refresh:SetText(L("mmd_vmd_npc.manager.refresh"))
     refresh.DoClick = function()
         request_list()
@@ -5307,10 +5779,15 @@ local function open_motion_browser()
     end
 
     local categoryCombo = vgui.Create("DComboBox", top)
-    categoryCombo:Dock(LEFT)
-    categoryCombo:SetZPos(2)
-    categoryCombo:SetWide(math.floor(220 * menuScale))
-    categoryCombo:DockMargin(0, 8, 8, 8)
+    if columnsMode then
+        categoryCombo:Dock(FILL)
+        categoryCombo:SetZPos(10)
+    else
+        categoryCombo:Dock(LEFT)
+        categoryCombo:SetZPos(2)
+        categoryCombo:SetWide(math.floor(220 * menuScale))
+        categoryCombo:DockMargin(0, 8, 8, 8)
+    end
     categoryCombo:SetSortItems(false)
     set_manager_font(categoryCombo, "MMDVMDNPCManagerText")
     categoryCombo.OnSelect = function(_, _, _, value)
@@ -5356,35 +5833,57 @@ local function open_motion_browser()
     -- Derma follows ZPos, so the search box and list get a higher ZPos than the
     -- buttons/strips they share space with. Otherwise the FILL area is computed
     -- before the edges reserve space and the panels overlap.
-    local search = vgui.Create("DTextEntry", top)
-    search:Dock(FILL)
-    search:SetZPos(10)
-    search:DockMargin(0, 8, 0, 8)
+    if not columnsMode then
+        search = vgui.Create("DTextEntry", top)
+        search:Dock(FILL)
+        search:SetZPos(10)
+        search:DockMargin(0, 8, 0, 8)
+    end
     search:SetPlaceholderText(L("mmd_vmd_npc.manager.search_placeholder"))
     set_manager_font(search, "MMDVMDNPCManagerText")
 
-    local list = vgui.Create("DListView", frame)
+    local list = vgui.Create("DListView", listSide)
     list:Dock(FILL)
     list:SetZPos(100)
+    if columnsMode then list:DockMargin(0, S(8), 0, 0) end
     -- Min widths (not fixed) so the columns always share the available width
     -- instead of summing past the frame and clipping the rightmost ones;
     -- DListView has no horizontal scrollbar. Bone/flex counts and the raw
     -- addon flag moved to the details pane — the list keeps what you scan for.
-    local columns = {
-        { list:AddColumn(L("mmd_vmd_npc.manager.column_motion_id")), 160 },
-        { list:AddColumn(L("mmd_vmd_npc.manager.column_english")), 110 },
-        { list:AddColumn(L("mmd_vmd_npc.manager.column_category")), 100 },
-        { list:AddColumn(L("mmd_vmd_npc.manager.column_duration")), 64 },
-        { list:AddColumn(L("mmd_vmd_npc.manager.column_frames")), 64 },
-        { list:AddColumn(L("mmd_vmd_npc.manager.column_music")), 52 },
-        { list:AddColumn(L("mmd_vmd_npc.manager.column_camera")), 52 },
-        { list:AddColumn(L("mmd_vmd_npc.manager.column_built")), 64 },
-        { list:AddColumn(L("mmd_vmd_npc.manager.column_wheel")), 56 },
+    -- The narrower list of the columns layout leaves the English name and the
+    -- frame count to the details beside it.
+    local COLUMNS = {
+        motion = { "mmd_vmd_npc.manager.column_motion_id", 160, function(row) return row.displayName end },
+        english = { "mmd_vmd_npc.manager.column_english", 110, function(row) return tostring(row.meta.englishName or "") end },
+        -- nil category = details not streamed yet; show blank, not a
+        -- confident (and possibly wrong) "User Import".
+        category = { "mmd_vmd_npc.manager.column_category", 100, function(row)
+            return row.meta.category and MMDVMDNPC.CategoryDisplayName(row.meta.category) or ""
+        end },
+        duration = { "mmd_vmd_npc.manager.column_duration", 64, function(row)
+            return string.format("%.2fs", tonumber(row.meta.duration) or 0)
+        end },
+        frames = { "mmd_vmd_npc.manager.column_frames", 64, function(row)
+            local meta = row.meta
+            return tostring(meta.frameCount or ((meta.frameEnd or 0) - (meta.frameStart or 0) + 1))
+        end },
+        music = { "mmd_vmd_npc.manager.column_music", 52, function(row)
+            return (row.meta.musicSound and row.meta.musicSound ~= "") and L("mmd_vmd_npc.ui.yes") or L("mmd_vmd_npc.ui.no")
+        end },
+        camera = { "mmd_vmd_npc.manager.column_camera", 52, function(row)
+            return row.meta.hasCamera and L("mmd_vmd_npc.ui.yes") or L("mmd_vmd_npc.ui.no")
+        end },
+        built = { "mmd_vmd_npc.manager.column_built", 64, function(row)
+            return row.meta.built and L("mmd_vmd_npc.ui.built") or L("mmd_vmd_npc.ui.missing")
+        end },
+        wheel = { "mmd_vmd_npc.manager.column_wheel", 56, function(row) return row.wheelText end },
     }
-    local WHEEL_COLUMN = 9
-    for _, columnInfo in ipairs(columns) do
-        local column, width = columnInfo[1], columnInfo[2]
-        if IsValid(column) and column.SetMinWidth then column:SetMinWidth(width) end
+    local columnOrder = columnsMode and { "motion", "category", "duration", "music", "camera", "built", "wheel" }
+        or { "motion", "english", "category", "duration", "frames", "music", "camera", "built", "wheel" }
+    local WHEEL_COLUMN = #columnOrder
+    for _, key in ipairs(columnOrder) do
+        local column = list:AddColumn(L(COLUMNS[key][1]))
+        if IsValid(column) and column.SetMinWidth then column:SetMinWidth(COLUMNS[key][2]) end
     end
     if list.SetDataHeight then list:SetDataHeight(math.floor(30 * MMDVMDNPC.MenuScale())) end
     if IsValid(list.Header) and list.Header.SetTall then list.Header:SetTall(32) end
@@ -5395,38 +5894,90 @@ local function open_motion_browser()
         end
     end
 
-    local details = vgui.Create("DLabel", frame)
-    details:Dock(BOTTOM)
-    details:SetTall(96)
+    if columnsMode then
+        settings = vgui.Create("DScrollPanel", right)
+        settings:Dock(FILL)
+        settings:SetZPos(100)
+    end
+    local settingsParent = settings or root
+    local function heading(text)
+        local label = vgui.Create("DLabel", settings)
+        label:Dock(TOP)
+        label:DockMargin(0, S(14), 0, S(4))
+        label:SetTall(S(24))
+        set_manager_font(label, "MMDVMDNPCManagerTextBold")
+        tint(label)
+        label:SetText(text)
+        return label
+    end
+
+    local details = vgui.Create("DLabel", settingsParent)
     details:SetWrap(true)
+    if columnsMode then
+        details:Dock(TOP)
+        details:SetAutoStretchVertical(true)
+    else
+        details:Dock(BOTTOM)
+        details:SetTall(96)
+    end
     set_manager_font(details, "MMDVMDNPCManagerDetails")
+    tint(details)
     details:SetText(L("mmd_vmd_npc.manager.select_motion_details"))
 
     -- One-line descriptive metadata (importer's 7-field table) + source link.
-    -- Hidden until a motion with any of those fields is selected.
-    local metaPanel = vgui.Create("DPanel", frame)
-    metaPanel:Dock(BOTTOM)
+    -- Hidden until a motion with any of those fields is selected. In columns
+    -- the fields wrap over as many lines as they need.
+    local metaPanel = vgui.Create("DPanel", settingsParent)
+    metaPanel:Dock(columnsMode and TOP or BOTTOM)
     metaPanel:SetTall(28)
     metaPanel:SetPaintBackground(false)
     metaPanel:SetVisible(false)
 
-    local metaLink = vgui.Create("DButton", metaPanel)
-    metaLink:Dock(RIGHT)
-    style_manager_button(metaLink, 130)
-    metaLink:SetText(L("mmd_vmd_npc.manager.open_link", "Open Link"))
-    metaLink:SetTooltip(L("mmd_vmd_npc.ui.link_warning"))
-    metaLink.MetaURL = ""
-    metaLink.DoClick = function(self)
-        local url = self.MetaURL
-        if url == "" then return end
-        -- gui.OpenURL silently ignores scheme-less URLs ("www.youtube.com/...").
-        if not string.match(url, "^https?://") then url = "https://" .. url end
-        gui.OpenURL(url)
+    local function link_button(holder)
+        local button = vgui.Create("DButton", holder)
+        style_manager_button(button, 130)
+        styled(button)
+        button:SetText(L("mmd_vmd_npc.manager.open_link", "Open Link"))
+        button:SetTooltip(L("mmd_vmd_npc.ui.link_warning"))
+        button.MetaURL = ""
+        button.DoClick = function(self)
+            local url = self.MetaURL
+            if url == "" then return end
+            -- gui.OpenURL silently ignores scheme-less URLs ("www.youtube.com/...").
+            if not string.match(url, "^https?://") then url = "https://" .. url end
+            gui.OpenURL(url)
+        end
+        return button
     end
 
-    local metaLabel = vgui.Create("DLabel", metaPanel)
-    metaLabel:Dock(FILL)
+    local metaLink, metaLabel
+    if columnsMode then
+        metaPanel:DockMargin(0, S(6), 0, 0)
+        metaLabel = vgui.Create("DLabel", metaPanel)
+        metaLabel:Dock(TOP)
+        metaLabel:SetWrap(true)
+        metaLabel:SetAutoStretchVertical(true)
+        local linkRow = vgui.Create("DPanel", metaPanel)
+        linkRow:Dock(TOP)
+        linkRow:DockMargin(0, S(4), 0, 0)
+        linkRow:SetTall(S(28))
+        linkRow:SetPaintBackground(false)
+        metaPanel.LinkRow = linkRow
+        metaLink = link_button(linkRow)
+        metaLink:Dock(LEFT)
+        -- The panel follows the wrapped fields and whether there is a link.
+        metaPanel.Think = function(self)
+            local tall = stacked_height(self)
+            if self:GetTall() ~= tall then self:SetTall(tall) end
+        end
+    else
+        metaLink = link_button(metaPanel)
+        metaLink:Dock(RIGHT)
+        metaLabel = vgui.Create("DLabel", metaPanel)
+        metaLabel:Dock(FILL)
+    end
     set_manager_font(metaLabel, "MMDVMDNPCManagerDetails")
+    tint(metaLabel, "muted")
     metaLabel:SetText("")
 
     local function update_meta_panel(meta)
@@ -5447,35 +5998,39 @@ local function open_motion_browser()
         local link = tostring(meta.link or "")
         metaLink.MetaURL = link
         metaLink:SetVisible(link ~= "")
-        metaLabel:SetText(table.concat(parts, "    "))
+        if IsValid(metaPanel.LinkRow) then metaPanel.LinkRow:SetVisible(link ~= "") end
+        metaLabel:SetText(table.concat(parts, columnsMode and "\n" or "    "))
+        metaLabel:SetVisible(not columnsMode or #parts > 0)
         metaPanel:SetVisible(#parts > 0 or link ~= "")
+        metaPanel:InvalidateLayout()
     end
 
-    local audioPanel = vgui.Create("DPanel", frame)
-    audioPanel:Dock(BOTTOM)
-    audioPanel:SetTall(56)
+    if columnsMode then heading(L("mmd_vmd_npc.ui.audio_sync")) end
 
-    local audioOptionsPanel = vgui.Create("DPanel", frame)
-    audioOptionsPanel:Dock(BOTTOM)
-    audioOptionsPanel:SetTall(52)
+    local audioPanel = vgui.Create("DPanel", settingsParent)
+    audioPanel:Dock(columnsMode and TOP or BOTTOM)
+    audioPanel:SetTall(columnsMode and S(32) or 56)
+    if theme.light then audioPanel:SetPaintBackground(false) end
 
-    local musicToggle = vgui.Create("DCheckBoxLabel", audioOptionsPanel)
-    musicToggle:Dock(LEFT)
-    musicToggle:SetWide(170)
+    local audioOptionsPanel, playbackOptionsPanel
+    if not columnsMode then
+        audioOptionsPanel = vgui.Create("DPanel", root)
+        audioOptionsPanel:Dock(BOTTOM)
+        audioOptionsPanel:SetTall(52)
+    end
+
+    local musicToggle = vgui.Create("DCheckBoxLabel", audioOptionsPanel or settings)
     musicToggle:SetText(L("mmd_vmd_npc.manager.play_music"))
     musicToggle:SetConVar("mmd_vmd_npc_music_enabled")
     set_manager_font(musicToggle.Label, "MMDVMDNPCManagerText")
 
-    local omniToggle = vgui.Create("DCheckBoxLabel", audioOptionsPanel)
-    omniToggle:Dock(LEFT)
-    omniToggle:SetWide(330)
+    local omniToggle = vgui.Create("DCheckBoxLabel", audioOptionsPanel or settings)
     omniToggle:SetText(L("mmd_vmd_npc.ui.music_omni"))
     omniToggle:SetConVar("mmd_vmd_npc_music_omni")
     omniToggle:SetTooltip(L("mmd_vmd_npc.ui.music_omni_help"))
     set_manager_font(omniToggle.Label, "MMDVMDNPCManagerText")
 
-    local volumeSlider = vgui.Create("DNumSlider", audioOptionsPanel)
-    volumeSlider:Dock(FILL)
+    local volumeSlider = vgui.Create("DNumSlider", audioOptionsPanel or settings)
     volumeSlider:SetText(L("mmd_vmd_npc.manager.volume"))
     volumeSlider:SetMin(0)
     volumeSlider:SetMax(2)
@@ -5485,21 +6040,19 @@ local function open_motion_browser()
 
     -- Camera auto-enter + music distance behavior: applies to any playback the
     -- player starts, whichever UI (wheel, this menu, the tool) started it.
-    local playbackOptionsPanel = vgui.Create("DPanel", frame)
-    playbackOptionsPanel:Dock(BOTTOM)
-    playbackOptionsPanel:SetTall(52)
+    if not columnsMode then
+        playbackOptionsPanel = vgui.Create("DPanel", root)
+        playbackOptionsPanel:Dock(BOTTOM)
+        playbackOptionsPanel:SetTall(52)
+    end
 
-    local cameraAutoToggle = vgui.Create("DCheckBoxLabel", playbackOptionsPanel)
-    cameraAutoToggle:Dock(LEFT)
-    cameraAutoToggle:SetWide(350)
+    local cameraAutoToggle = vgui.Create("DCheckBoxLabel", playbackOptionsPanel or settings)
     cameraAutoToggle:SetText(L("mmd_vmd_npc.camera.auto_option"))
     cameraAutoToggle:SetConVar("mmd_vmd_npc_camera_auto")
     cameraAutoToggle:SetTooltip(L("mmd_vmd_npc.camera.auto_option_help"))
     set_manager_font(cameraAutoToggle.Label, "MMDVMDNPCManagerText")
 
-    local rangeSlider = vgui.Create("DNumSlider", playbackOptionsPanel)
-    rangeSlider:Dock(LEFT)
-    rangeSlider:SetWide(300)
+    local rangeSlider = vgui.Create("DNumSlider", playbackOptionsPanel or settings)
     rangeSlider:SetText(L("mmd_vmd_npc.ui.music_range"))
     rangeSlider:SetMin(100)
     rangeSlider:SetMax(5000)
@@ -5507,14 +6060,38 @@ local function open_motion_browser()
     rangeSlider:SetConVar("mmd_vmd_npc_music_range")
     set_manager_font(rangeSlider.Label, "MMDVMDNPCManagerText")
 
-    local fadeSlider = vgui.Create("DNumSlider", playbackOptionsPanel)
-    fadeSlider:Dock(FILL)
+    local fadeSlider = vgui.Create("DNumSlider", playbackOptionsPanel or settings)
     fadeSlider:SetText(L("mmd_vmd_npc.ui.music_fade"))
     fadeSlider:SetMin(10)
     fadeSlider:SetMax(2000)
     fadeSlider:SetDecimals(0)
     fadeSlider:SetConVar("mmd_vmd_npc_music_fade")
     set_manager_font(fadeSlider.Label, "MMDVMDNPCManagerText")
+
+    if columnsMode then
+        -- One setting a line, under the playback heading.
+        local playbackHeading = heading(L("mmd_vmd_npc.ui.playback"))
+        playbackHeading:SetZPos(10)
+        for index, control in ipairs({ musicToggle, omniToggle, volumeSlider, cameraAutoToggle, rangeSlider, fadeSlider }) do
+            control:SetParent(settings)
+            control:Dock(TOP)
+            control:SetZPos(10 + index)
+            control:DockMargin(0, S(4), 0, 0)
+            control:SetTall(control.Slider and S(30) or S(24))
+            tint(control)
+        end
+    else
+        musicToggle:Dock(LEFT)
+        musicToggle:SetWide(170)
+        omniToggle:Dock(LEFT)
+        omniToggle:SetWide(330)
+        volumeSlider:Dock(FILL)
+        cameraAutoToggle:Dock(LEFT)
+        cameraAutoToggle:SetWide(350)
+        rangeSlider:Dock(LEFT)
+        rangeSlider:SetWide(300)
+        fadeSlider:Dock(FILL)
+    end
 
     local offsetEntry = vgui.Create("DNumberWang", audioPanel)
     offsetEntry:Dock(LEFT)
@@ -5528,28 +6105,53 @@ local function open_motion_browser()
     audioLabel:Dock(FILL)
     audioLabel:SetWrap(true)
     set_manager_font(audioLabel, "MMDVMDNPCManagerDetails")
+    tint(audioLabel, "muted")
     audioLabel:SetText(L("mmd_vmd_npc.manager.audio_offset_help"))
 
     local audioPreview = vgui.Create("DButton", audioPanel)
     audioPreview:Dock(RIGHT)
     style_manager_button(audioPreview, 160)
+    styled(audioPreview)
     audioPreview:SetText(L("mmd_vmd_npc.manager.preview_music_only"))
 
     local motionPreview = vgui.Create("DButton", audioPanel)
     motionPreview:Dock(RIGHT)
     style_manager_button(motionPreview, 160)
+    styled(motionPreview)
     motionPreview:SetText(L("mmd_vmd_npc.manager.preview_motion"))
 
     local audioStop = vgui.Create("DButton", audioPanel)
     audioStop:Dock(RIGHT)
     style_manager_button(audioStop, 120)
+    styled(audioStop)
     audioStop:SetText(L("mmd_vmd_npc.manager.stop_music"))
     audioStop.DoClick = stop_audio_preview
 
     local audioSave = vgui.Create("DButton", audioPanel)
     audioSave:Dock(RIGHT)
     style_manager_button(audioSave, 125)
+    styled(audioSave)
     audioSave:SetText(L("mmd_vmd_npc.manager.save_offset"))
+
+    if columnsMode then
+        -- The offset and Save on one line, the help under them, then the three
+        -- previews sharing a line.
+        audioSave:Dock(LEFT)
+        audioSave:DockMargin(S(8), 0, 0, 0)
+        audioLabel:SetParent(settings)
+        audioLabel:Dock(TOP)
+        audioLabel:DockMargin(0, S(4), 0, 0)
+        audioLabel:SetAutoStretchVertical(true)
+        local previews = button_row(settings, { audioPreview, motionPreview, audioStop }, S(32), S(6))
+        previews:DockMargin(0, S(6), 0, 0)
+        audioPreview:Dock(NODOCK)
+        motionPreview:Dock(NODOCK)
+        audioStop:Dock(NODOCK)
+        -- Keep the audio lines above the playback heading.
+        audioLabel:SetZPos(2)
+        previews:SetZPos(3)
+        audioPanel:SetZPos(1)
+    end
 
     local selectedMotion = nil
     local selectedMeta = nil
@@ -5599,8 +6201,10 @@ local function open_motion_browser()
                     -- via line.Meta) must be part of the fingerprint, or a
                     -- re-import with unchanged id would never refresh the row.
                     -- meta.modified (file mtime) covers all content changes.
+                    -- The Built cell is left out: it changes with the selected
+                    -- actor and is updated in place below.
                     signature[#signature + 1] = table.concat({
-                        tostring(meta.id), displayName, tostring(meta.built),
+                        tostring(meta.id), displayName,
                         wheelText, tostring(meta.category or ""),
                         tostring(meta.englishName or ""),
                         tostring(meta.modified or ""), tostring(meta.duration or ""),
@@ -5611,7 +6215,27 @@ local function open_motion_browser()
             end
         end
         local signatureText = table.concat(signature, "\2")
-        if signatureText == lastPopulateSignature then return end
+        if signatureText == lastPopulateSignature then
+            -- Same rows: only the Built cells can differ (a selection, an assignment, a build). A
+            -- rebuild of every row here stalled the game at each click (the user's report of
+            -- 2026-11-14); a cell's text is enough.
+            local builtColumn
+            for index, key in ipairs(columnOrder) do
+                if key == "built" then builtColumn = index end
+            end
+            for _, line in ipairs(list:GetLines()) do
+                -- The details arrive as new tables: rows point at the current ones.
+                local meta = MMDVMDNPC.MotionDetails and MMDVMDNPC.MotionDetails[line.MotionID] or line.Meta
+                if istable(meta) then
+                    line.Meta = meta
+                    if builtColumn then
+                        local text = COLUMNS.built[3]({ meta = meta })
+                        if line:GetColumnText(builtColumn) ~= text then line:SetColumnText(builtColumn, text) end
+                    end
+                end
+            end
+            return
+        end
         lastPopulateSignature = signatureText
 
         local previouslySelected = selectedMotion
@@ -5619,19 +6243,9 @@ local function open_motion_browser()
         local reselectLine = nil
         for _, row in ipairs(visible) do
             local meta = row.meta
-            local line = list:AddLine(
-                row.displayName,
-                tostring(meta.englishName or ""),
-                -- nil category = details not streamed yet; show blank, not a
-                -- confident (and possibly wrong) "User Import".
-                meta.category and MMDVMDNPC.CategoryDisplayName(meta.category) or "",
-                string.format("%.2fs", tonumber(meta.duration) or 0),
-                tostring(meta.frameCount or ((meta.frameEnd or 0) - (meta.frameStart or 0) + 1)),
-                (meta.musicSound and meta.musicSound ~= "") and L("mmd_vmd_npc.ui.yes") or L("mmd_vmd_npc.ui.no"),
-                meta.hasCamera and L("mmd_vmd_npc.ui.yes") or L("mmd_vmd_npc.ui.no"),
-                meta.built and L("mmd_vmd_npc.ui.built") or L("mmd_vmd_npc.ui.missing"),
-                row.wheelText
-            )
+            local values = {}
+            for index, key in ipairs(columnOrder) do values[index] = COLUMNS[key][3](row) end
+            local line = list:AddLine(unpack(values, 1, #columnOrder))
             line.MotionID = meta.id
             line.Meta = meta
             style_manager_list_line(line)
@@ -5678,7 +6292,7 @@ local function open_motion_browser()
         populateQueued = true
         timer.Simple(0, function()
             populateQueued = false
-            if IsValid(frame) then populate() end
+            if IsValid(root) then populate() end
         end)
     end
 
@@ -5717,7 +6331,7 @@ local function open_motion_browser()
     list.DoDoubleClick = function(_, _, line)
         update_selection(line)
         if line and line.MotionID then
-            MMDVMDNPC.OpenDebugMenu(line.MotionID, DEBUG_REFERENCE_FRAME)
+            MMDVMDNPC.ShowDebugMenu(line.MotionID, DEBUG_REFERENCE_FRAME)
         end
     end
 
@@ -5725,25 +6339,28 @@ local function open_motion_browser()
         schedule_populate()
     end
 
-    local controls = vgui.Create("DPanel", frame)
+    local controls = vgui.Create("DPanel", right or root)
     controls:Dock(BOTTOM)
     controls:SetTall(54)
+    if columnsMode then controls:DockMargin(0, S(8), 0, 0) end
 
     local open = vgui.Create("DButton", controls)
     open:Dock(LEFT)
     style_manager_button(open, 140)
+    styled(open)
     open:SetText(L("mmd_vmd_npc.manager.debug"))
     open.DoClick = function()
         local selected = list:GetSelectedLine()
         local line = selected and list:GetLine(selected)
         if line and line.MotionID then
-            MMDVMDNPC.OpenDebugMenu(line.MotionID, DEBUG_REFERENCE_FRAME)
+            MMDVMDNPC.ShowDebugMenu(line.MotionID, DEBUG_REFERENCE_FRAME)
         end
     end
 
     local build = vgui.Create("DButton", controls)
     build:Dock(LEFT)
     style_manager_button(build, 170)
+    styled(build, "primary")
     build:SetText(L("mmd_vmd_npc.manager.build_selected"))
     build.DoClick = function()
         if selectedMotion then
@@ -5754,6 +6371,7 @@ local function open_motion_browser()
     local play = vgui.Create("DButton", controls)
     play:Dock(LEFT)
     style_manager_button(play, 170)
+    styled(play, "success")
     play:SetText(L("mmd_vmd_npc.manager.play_built"))
     play.DoClick = function()
         if selectedMotion then
@@ -5764,6 +6382,7 @@ local function open_motion_browser()
     local star = vgui.Create("DButton", controls)
     star:Dock(LEFT)
     style_manager_button(star, 190)
+    styled(star)
 
     update_wheel_button = function()
         if not IsValid(star) then return end
@@ -5771,10 +6390,10 @@ local function open_motion_browser()
             and MMDVMDNPC.IsFavorite and MMDVMDNPC.IsFavorite(selectedMotion)
         if inWheel then
             star:SetText(L("mmd_vmd_npc.manager.wheel_remove", "★ Remove From Wheel"))
-            star:SetTextColor(Color(255, 200, 90))
+            if not theme.light then star:SetTextColor(Color(255, 200, 90)) end
         else
             star:SetText(L("mmd_vmd_npc.manager.wheel_add", "☆ Add To Wheel"))
-            star:SetTextColor(Color(255, 255, 255))
+            if not theme.light then star:SetTextColor(Color(255, 255, 255)) end
         end
     end
     update_wheel_button()
@@ -5822,6 +6441,7 @@ local function open_motion_browser()
     local rename = vgui.Create("DButton", controls)
     rename:Dock(LEFT)
     style_manager_button(rename, 110)
+    styled(rename)
     rename:SetText(L("mmd_vmd_npc.manager.rename", "Rename"))
     rename.DoClick = function()
         if selectedMotion and selectedMotion ~= "" then
@@ -5845,6 +6465,7 @@ local function open_motion_browser()
     local stop = vgui.Create("DButton", controls)
     stop:Dock(LEFT)
     style_manager_button(stop, 120)
+    styled(stop)
     stop:SetText(L("mmd_vmd_npc.manager.stop"))
     stop.DoClick = function()
         MMDVMDNPC.RequestStopSelectedMotion()
@@ -5854,6 +6475,7 @@ local function open_motion_browser()
     local clearModel = vgui.Create("DButton", controls)
     clearModel:Dock(LEFT)
     style_manager_button(clearModel, 190)
+    styled(clearModel)
     clearModel:SetText(L("mmd_vmd_npc.manager.clear_this_model"))
     clearModel.DoClick = function()
         MMDVMDNPC.RequestClearBuiltSelectedMotion("model")
@@ -5863,6 +6485,7 @@ local function open_motion_browser()
     local clearAll = vgui.Create("DButton", controls)
     clearAll:Dock(LEFT)
     style_manager_button(clearAll, 235)
+    styled(clearAll)
     clearAll:SetText(L("mmd_vmd_npc.manager.clear_all_models"))
     clearAll.DoClick = function()
         MMDVMDNPC.RequestClearBuiltSelectedMotion("all")
@@ -5874,7 +6497,7 @@ local function open_motion_browser()
     deleteMotion:SetText(L("mmd_vmd_npc.manager.delete_motion_music"))
     style_manager_button(deleteMotion)
     set_manager_font(deleteMotion, "MMDVMDNPCManagerTextBold")
-    deleteMotion:SetTextColor(Color(180, 40, 40))
+    if theme.light then styled(deleteMotion, "danger") else deleteMotion:SetTextColor(Color(180, 40, 40)) end
     deleteMotion.DoClick = function()
         if not selectedMotion or selectedMotion == "" then
             play_ui_cue("blocked")
@@ -5897,8 +6520,42 @@ local function open_motion_browser()
     -- Consistent breathing room between the action buttons; the strip itself
     -- stays transparent so the frame reads as one surface.
     controls:SetPaintBackground(false)
-    for _, button in ipairs({ open, build, play, star, rename, stop, clearModel, clearAll, deleteMotion }) do
-        if IsValid(button) then button:DockMargin(0, 8, 8, 8) end
+    if columnsMode then
+        -- The selected motion's actions stay under its settings: build and
+        -- play first, the build cache below. The list's own actions (debug,
+        -- wheel, rename, delete) sit under the list, two by two.
+        local rowHeight, gap = S(34), S(6)
+        for _, button in ipairs({ open, build, play, star, rename, stop, clearModel, clearAll, deleteMotion }) do
+            button:Dock(NODOCK)
+        end
+        local cacheHeading = vgui.Create("DLabel", controls)
+        cacheHeading:Dock(TOP)
+        cacheHeading:SetTall(S(22))
+        set_manager_font(cacheHeading, "MMDVMDNPCManagerDetails")
+        tint(cacheHeading, "muted")
+        cacheHeading:SetText(L("mmd_vmd_npc.ui.manage_built_cache"))
+        local playRow = button_row(controls, { build, play, stop }, rowHeight, gap)
+        playRow:SetZPos(-1)
+        local cacheRow = button_row(controls, { clearModel, clearAll }, rowHeight, gap)
+        cacheRow:DockMargin(0, 0, 0, 0)
+        playRow:DockMargin(0, 0, 0, S(8))
+        controls:SetTall(rowHeight * 2 + S(22) + S(8))
+
+        local manage = vgui.Create("DPanel", left)
+        manage:Dock(BOTTOM)
+        manage:SetPaintBackground(false)
+        manage:DockMargin(0, S(8), 0, 0)
+        local firstRow = button_row(manage, { rename, star }, rowHeight, gap)
+        local secondRow = button_row(manage, { open, deleteMotion }, rowHeight, gap)
+        secondRow:DockMargin(0, gap, 0, 0)
+        manage:SetTall(rowHeight * 2 + gap)
+        firstRow:SetZPos(1)
+        secondRow:SetZPos(2)
+        root.Manage = manage
+    else
+        for _, button in ipairs({ open, build, play, star, rename, stop, clearModel, clearAll, deleteMotion }) do
+            if IsValid(button) then button:DockMargin(0, 8, 8, 8) end
+        end
     end
 
     audioPreview.DoClick = function()
@@ -5918,40 +6575,64 @@ local function open_motion_browser()
         end
     end
 
-    local hookID = "MMDVMDNPCMotionBrowser_" .. tostring(frame)
-    hook.Add("MMDVMDNPCMotionListUpdated", hookID, function() schedule_populate() end)
-    hook.Add("MMDVMDNPCMotionDetailsUpdated", hookID .. "_Details", function()
+    -- Hooks keyed by the panel: they go with it (hook.Run passes it first).
+    hook.Add("MMDVMDNPCMotionListUpdated", root, function() schedule_populate() end)
+    hook.Add("MMDVMDNPCMotionDetailsUpdated", root, function()
         if rebuild_category_combo then rebuild_category_combo() end
         schedule_populate()
     end)
-    hook.Add("MMDVMDNPCWheelFavoritesChanged", hookID .. "_Wheel", function()
+    hook.Add("MMDVMDNPCWheelFavoritesChanged", root, function()
         if update_wheel_button then update_wheel_button() end
         lastPopulateSignature = nil
         schedule_populate()
     end)
-    hook.Add("MMDVMDNPCAudioSettingsUpdated", hookID .. "_Audio", function(motionID, offset)
+    hook.Add("MMDVMDNPCAudioSettingsUpdated", root, function(_, motionID, offset)
         if motionID == selectedMotion and IsValid(offsetEntry) then
             offsetEntry:SetValue(offset)
         end
     end)
-    frame.OnRemove = function()
-        hook.Remove("MMDVMDNPCMotionListUpdated", hookID)
-        hook.Remove("MMDVMDNPCMotionDetailsUpdated", hookID .. "_Details")
-        hook.Remove("MMDVMDNPCWheelFavoritesChanged", hookID .. "_Wheel")
-        hook.Remove("MMDVMDNPCAudioSettingsUpdated", hookID .. "_Audio")
+    -- What the window did when it closed.
+    function root:Release()
+        hook.Remove("MMDVMDNPCMotionListUpdated", self)
+        hook.Remove("MMDVMDNPCMotionDetailsUpdated", self)
+        hook.Remove("MMDVMDNPCWheelFavoritesChanged", self)
+        hook.Remove("MMDVMDNPCAudioSettingsUpdated", self)
         stop_audio_preview()
     end
+    root.OnRemove = root.Release
 
     rebuild_category_combo()
     populate()
     request_list()
     request_motion_details()
+    MMDVMDNPC.OwnScale(root)
+    return root
+end
+
+local function open_motion_browser()
+    local frame = vgui.Create("DFrame")
+    frame:SetTitle(L("mmd_vmd_npc.manager.title"))
+    local menuScale = MMDVMDNPC.MenuScale()
+    local frameWidth = math.Clamp(math.floor(1180 * menuScale), 640, ScrW() - 40)
+    local frameHeight = math.Clamp(math.floor(760 * menuScale), 460, ScrH() - 40)
+    frame:SetSize(frameWidth, frameHeight)
+    if frame.SetSizable then frame:SetSizable(true) end
+    if frame.SetMinWidth then frame:SetMinWidth(math.min(980, frameWidth)) end
+    if frame.SetMinHeight then frame:SetMinHeight(math.min(660, frameHeight)) end
+    frame:Center()
+    frame:MakePopup()
+    local manager = MMDVMDNPC.BuildMotionManager(frame)
+    frame.OnRemove = function()
+        if IsValid(manager) then manager:Release() end
+    end
+    return frame
 end
 
 concommand.Add("mmdvmd_menu", open_motion_browser)
 MMDVMDNPC.OpenMotionManager = open_motion_browser
 
 concommand.Add("mmdvmd_list", function()
+    MMDVMDNPC.PrintNextMotionList = true
     request_list()
 end)
 
@@ -5961,7 +6642,7 @@ concommand.Add("mmdvmd_debug", function(_, _, args)
         print("[MMD VMD] " .. L("mmd_vmd_npc.console.debug_usage"))
         return
     end
-    MMDVMDNPC.OpenDebugMenu(motionID, args and args[2] or DEBUG_REFERENCE_FRAME)
+    MMDVMDNPC.ShowDebugMenu(motionID, args and args[2] or DEBUG_REFERENCE_FRAME)
 end)
 
 hook.Add("PlayerBindPress", "MMD_SpaceToStopAnimation", function(ply, bind, pressed)

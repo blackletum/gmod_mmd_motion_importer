@@ -6,14 +6,14 @@ if SERVER then
     AddCSLuaFile("mmd_vmd_npc/cl_camera.lua")
     AddCSLuaFile("mmd_vmd_npc/cl_menu.lua")
     AddCSLuaFile("mmd_vmd_npc/cl_flashlight.lua")
-    AddCSLuaFile("mmd_vmd_npc/cl_import_data.lua")
-    AddCSLuaFile("mmd_vmd_npc/cl_import_bake.lua")
-    AddCSLuaFile("mmd_vmd_npc/cl_importer.lua")
+    AddCSLuaFile("mmd_vmd_npc/cl_light_gain.lua")
 
     util.AddNetworkString("mmdvmd_list_request")
     util.AddNetworkString("mmdvmd_list_response")
     util.AddNetworkString("mmdvmd_motion_details_request")
     util.AddNetworkString("mmdvmd_motion_details_response")
+    util.AddNetworkString("mmdvmd_built_flags_request")
+    util.AddNetworkString("mmdvmd_built_flags")
     util.AddNetworkString("mmdvmd_pause_status_request")
     util.AddNetworkString("mmdvmd_pause_status_response")
     util.AddNetworkString("mmdvmd_debug_request")
@@ -69,12 +69,10 @@ include("mmd_vmd_npc/sh_core.lua")
 
 if SERVER then
     include("mmd_vmd_npc/sv_cache.lua")
+    include("mmd_vmd_npc/sv_skeletons.lua")
     include("mmd_vmd_npc/sv_commands.lua")
 else
     include("mmd_vmd_npc/cl_camera.lua")
     include("mmd_vmd_npc/cl_menu.lua")
     include("mmd_vmd_npc/cl_flashlight.lua")
-    include("mmd_vmd_npc/cl_import_data.lua")
-    include("mmd_vmd_npc/cl_import_bake.lua")
-    include("mmd_vmd_npc/cl_importer.lua")
 end
