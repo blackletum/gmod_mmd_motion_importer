@@ -18,15 +18,18 @@ end
 -- The player's own music for a dance (ADR 0434): kept on this computer only, listed with its offset in
 -- settings/own_music.json. Other players do not have the file, so they hear the dance's own music (or none). The file
 -- comes from the player's music folder (ADR 0449, below), copied to data/mmd_vmd_npc/own_music/<motion id>.<ext> or,
--- when Garry's Mod's file functions cannot open its name, played where it is; or, where the motion importer's file
--- access answers, from Windows' file dialog (a copy).
+-- when Garry's Mod's file functions do not reach it, played where it is; or, where the motion importer's file access
+-- answers, from Windows' file dialog (a copy).
+-- Nothing is deleted but copies this code made, each written down in the list when it falls out of use: the music
+-- folder's files, whatever else is in own_music and, while the list cannot be read, every copy stay.
 -- ---------------------------------------------------------------------------
-local OWN_ROOT = (MMDVMDNPC.DataRoot or "mmd_vmd_npc") .. "/own_music"
-local IMPORT_ROOT = (MMDVMDNPC.DataRoot or "mmd_vmd_npc") .. "/music_import"
-local OWN_INDEX = (MMDVMDNPC.SettingsRoot or "mmd_vmd_npc/settings") .. "/own_music.json"
+local DATA_ROOT = MMDVMDNPC.DataRoot or "mmd_vmd_npc"
+local SETTINGS_ROOT = MMDVMDNPC.SettingsRoot or "mmd_vmd_npc/settings"
+local OWN_ROOT = DATA_ROOT .. "/own_music"
+local IMPORT_ROOT = DATA_ROOT .. "/music_import"
+local OWN_INDEX = SETTINGS_ROOT .. "/own_music.json"
 local AUDIO_EXTENSIONS = { "mp3", "ogg", "wav" }
 Music.OwnOffsetLimit = 60
-local ownIndex
 -- The playing dances of a motion take the music the player now has for it (assigned with the playback below).
 local refresh_playing
 
@@ -36,6 +39,12 @@ local function own_id(motionID)
     return id
 end
 
+local function listed_type(name)
+    local extension = string.match(string.lower(tostring(name or "")), "%.(%w+)$")
+    if extension == "mp3" or extension == "ogg" or extension == "wav" then return extension end
+    return nil
+end
+
 local function inside(relative, root)
     return string.sub(string.lower(relative), 1, #root + 1) == string.lower(root) .. "/"
 end
@@ -43,53 +52,148 @@ end
 -- The data/ path of an entry's file: a copy in the own music folder, or a file of the music folder played where it is.
 local function own_file(entry)
     local relative = string.match(tostring(istable(entry) and entry.sound or ""), "^data/(.+)$")
-    if not relative or string.find(relative, "..", 1, true) then return nil end
-    local extension
-    if inside(relative, OWN_ROOT) then
-        extension = string.match(string.lower(relative), "^" .. string.lower(OWN_ROOT) .. "/[%w_%-%.]+%.(%w+)$")
-    elseif inside(relative, IMPORT_ROOT) then
-        local name = string.sub(relative, #IMPORT_ROOT + 2)
-        if name == "" or string.find(name, "[/\\:]") then return nil end
-        extension = string.match(string.lower(name), "%.(%w+)$")
-    end
-    if extension ~= "mp3" and extension ~= "ogg" and extension ~= "wav" then return nil end
+    local root = relative and (inside(relative, OWN_ROOT) and OWN_ROOT or inside(relative, IMPORT_ROOT) and IMPORT_ROOT)
+    if not root then return nil end
+    -- One name and no separator: it cannot lead out of the folder, whatever dots it holds.
+    local name = string.sub(relative, #root + 2)
+    if string.find(name, "[/\\:]") or not listed_type(name) then return nil end
+    -- A copy's name is this code's: the motion's id, which has no two dots in a row.
+    if root == OWN_ROOT and (string.find(name, "..", 1, true) or not string.find(name, "^[%w_%-%.]+$")) then return nil end
     return relative
 end
 
--- Garry's Mod's file functions do not see a name with letters outside ASCII (measured: file.Exists false, file.Open
--- nil), which file.Find lists and sound.PlayFile plays: such a file is looked for in its folder's listing.
+-- A name as the game can show it. Windows gives names in the PC's own code page, which is no UTF-8 unless its UTF-8
+-- option is on: the letters the game cannot read then show as a mark.
+local function shown_name(name)
+    name = tostring(name or "")
+    return utf8 and utf8.force and utf8.force(name) or name
+end
+
+-- Whether the music folder lists the file. The game does not reach every file it lists: its file functions refuse letters
+-- outside ASCII and two dots in a row, sound.PlayFile the dots too, and a letter the PC's code page does not have arrives
+-- as "?" or as another letter like it.
+local listing, listingFrame
+local function in_music_folder(name)
+    local frame = FrameNumber and FrameNumber()
+    if not listing or not isnumber(frame) or frame ~= listingFrame then
+        listing, listingFrame = {}, frame
+        for _, listed in ipairs(file.Find(IMPORT_ROOT .. "/*", "DATA") or {}) do listing[listed] = true end
+    end
+    return listing[name] == true
+end
+
 local function own_exists(relative)
     if file.Exists(relative, "DATA") then return true end
-    local folder, name = string.match(relative, "^(.+)/([^/]+)$")
-    if not folder or not string.find(name, "[\128-\255]") then return false end
-    for _, listed in ipairs(file.Find(folder .. "/*", "DATA") or {}) do
-        if listed == name then return true end
+    return inside(relative, IMPORT_ROOT) and in_music_folder(string.sub(relative, #IMPORT_ROOT + 2))
+end
+
+-- The list: the entries by motion id and, in the same file under a key no motion id can be, the copies nothing uses any
+-- more, which go at the next start. In memory those are file name = size (as text, "-1" for one that is not whole yet).
+local UNUSED_KEY = "*unused"
+local ownIndex, unusedCopies
+-- The list is there but could not be read: it is no empty list. Nothing is deleted then, and it is read again before
+-- anything is written over it.
+local indexUnread, nextIndexRead = false, 0
+local save_own_index
+
+-- JSON holds UTF-8: a path that is none (a name in the PC's own code page) is written as its bytes.
+local function to_hex(text)
+    return (string.gsub(text, ".", function(c) return string.format("%02x", string.byte(c)) end))
+end
+local function from_hex(text)
+    return (string.gsub(text, "%x%x", function(pair) return string.char(tonumber(pair, 16)) end))
+end
+
+local function read_own_index()
+    -- The last argument keeps a motion id that is a number the text it is.
+    local parsed = util.JSONToTable(file.Read(OWN_INDEX, "DATA") or "", false, true)
+    if not istable(parsed) then return nil end
+    local index, unused = {}, {}
+    for id, entry in pairs(parsed) do
+        if id == UNUSED_KEY then
+            for _, copy in pairs(istable(entry) and entry or {}) do
+                if istable(copy) and isstring(copy.file) then unused[copy.file] = copy.size or "-1" end
+            end
+        elseif istable(entry) then
+            if isstring(entry.bytes) then entry.sound, entry.bytes = from_hex(entry.bytes), nil end
+            index[tostring(id)] = entry
+        end
     end
-    return false
+    return index, unused
 end
 
 local function own_index()
-    if ownIndex then return ownIndex end
-    local parsed = util.JSONToTable(file.Read(OWN_INDEX, "DATA") or "")
-    ownIndex = istable(parsed) and parsed or {}
+    if ownIndex and (not indexUnread or RealTime() < nextIndexRead) then return ownIndex end
+    local index, unused = read_own_index()
+    if index and ownIndex and (next(ownIndex) ~= nil or next(unusedCopies) ~= nil) then
+        -- Read after all: what the player chose meanwhile goes on top, and into the file.
+        for id, entry in pairs(ownIndex) do index[id] = entry end
+        for name, size in pairs(unusedCopies) do unused[name] = size end
+        timer.Simple(0, function() save_own_index() end)
+    end
+    indexUnread = not index and file.Exists(OWN_INDEX, "DATA")
+    nextIndexRead = RealTime() + 5
+    ownIndex, unusedCopies = index or ownIndex or {}, unused or unusedCopies or {}
     return ownIndex
 end
 
-local function save_own_index()
-    file.CreateDir(MMDVMDNPC.DataRoot or "mmd_vmd_npc")
-    file.CreateDir(MMDVMDNPC.SettingsRoot or "mmd_vmd_npc/settings")
-    file.Write(OWN_INDEX, util.TableToJSON(own_index(), true))
+function save_own_index()
+    if indexUnread then nextIndexRead = 0 end
+    local index = own_index()
+    if indexUnread then
+        -- What cannot be understood is kept under another name first. A file another program holds is left alone: the
+        -- choice stays in memory until the list can be read.
+        local text = file.Read(OWN_INDEX, "DATA")
+        if text == nil then return end
+        if text ~= "" then file.Write(SETTINGS_ROOT .. "/own_music_unreadable.json", text) end
+        indexUnread = false
+    end
+    local out = {}
+    for id, entry in pairs(index) do
+        local row = table.Copy(entry)
+        if row.sound and row.sound ~= shown_name(row.sound) then row.bytes, row.sound = to_hex(row.sound), nil end
+        out[id] = row
+    end
+    local unused = {}
+    for name, size in pairs(unusedCopies) do unused[#unused + 1] = { file = name, size = size } end
+    if #unused > 0 then out[UNUSED_KEY] = unused end
+    file.CreateDir(DATA_ROOT)
+    file.CreateDir(SETTINGS_ROOT)
+    file.Write(OWN_INDEX, util.TableToJSON(out, true))
 end
 
-local function remove_own_files(id, keepExtension)
-    for _, extension in ipairs(AUDIO_EXTENSIONS) do
-        local path = OWN_ROOT .. "/" .. id .. "." .. extension
-        if extension ~= keepExtension and file.Exists(path, "DATA") then file.Delete(path) end
+-- The copies the entries name, by path in small letters.
+local function named_copies()
+    local named = {}
+    for _, entry in pairs(own_index()) do
+        local path = own_file(entry)
+        if path and inside(path, OWN_ROOT) then named[string.lower(path)] = true end
     end
+    return named
 end
+
+-- Deletes a copy written down as unused. It stays when an entry names it, or when it is not that copy any more (another
+-- size: the player put a file of theirs in its place). One that cannot go now, held open by a channel, stays written
+-- down for the next start.
+local function delete_unused(name)
+    local path = own_file({ sound = "data/" .. OWN_ROOT .. "/" .. tostring(name) })
+    local size = tonumber(unusedCopies[name]) or -1
+    local copy = path and not named_copies()[string.lower(path)] and (size < 0 or file.Size(path, "DATA") == size)
+    if copy then file.Delete(path) end
+    if not copy or not file.Exists(path, "DATA") then unusedCopies[name] = nil end
+end
+
+-- At the start, when nothing plays them.
+local function sweep_unused()
+    own_index()
+    if indexUnread or next(unusedCopies) == nil then return end
+    for name in pairs(unusedCopies) do delete_unused(name) end
+    save_own_index()
+end
+pcall(sweep_unused)
 
 -- The player's music for a motion: { sound = "data/...", name = <the chosen file's name>, offset = seconds }, or nil
--- (none chosen, or its file is gone).
+-- (none chosen, or its file is not there; back in its folder, it counts again).
 function Music.Own(motionID)
     local id = own_id(motionID)
     local entry = id and own_index()[id] or nil
@@ -103,33 +207,102 @@ local function own_changed(id)
 end
 
 -- Makes entry (nil: none) the motion's own music. The dances of the motion now playing switch to it where they are, a
--- preview stops, and the earlier copy goes; a copy a channel still holds open goes at the next start (the sweep below).
+-- preview stops, and only then the earlier copy goes (at the next start if a channel still holds it open).
 local function set_own(id, entry)
     local index = own_index()
-    local old = own_file(index[id])
+    local before = index[id]
+    local old = own_file(before)
+    old = old and inside(old, OWN_ROOT) and string.sub(old, #OWN_ROOT + 2) or nil
     index[id] = entry
+    if old then unusedCopies[old] = tostring(before.size or -1) end
     save_own_index()
     if Music.StopPreview then Music.StopPreview() end
     if refresh_playing then refresh_playing(id) end
-    if old and inside(old, OWN_ROOT) and string.lower(old) ~= string.lower(own_file(entry) or "") then file.Delete(old) end
+    if old then
+        delete_unused(old)
+        save_own_index()
+    end
     own_changed(id)
 end
 
--- A whole copy, staged as <id>_new.<ext>, becomes the motion's own music as <id>.<ext> (<id>-<n>.<ext> while an
--- earlier copy of that name is held open), with the chosen file's name and a fresh offset.
-local function commit_own(id, staged, extension, name, done)
-    local path = OWN_ROOT .. "/" .. id .. "." .. extension
-    for n = 2, 9 do
-        if file.Exists(path, "DATA") then file.Delete(path) end
-        if not file.Exists(path, "DATA") then break end
-        path = OWN_ROOT .. "/" .. id .. "-" .. n .. "." .. extension
+-- Copies under way, by motion id: the chosen file's name, and the copy's name without its type.
+local copies = {}
+
+-- Writes a copy under way down as unused (or, with no size, not any more), in each type it may turn out to be.
+local function note_copy(job, size)
+    for _, extension in ipairs(AUDIO_EXTENSIONS) do unusedCopies[job.base .. "." .. extension] = size end
+end
+
+-- A new copy gets a name nothing has: <motion id>.<type>, or <motion id>-<n>.<type>. No file, entry or other copy under
+-- way may have it in any type, so a copy never takes the place of another dance's, nor of one a playing dance holds.
+-- Until it is whole and chosen it counts as unused: cut short, it goes at the next start.
+local function start_copy(id, name)
+    local named = named_copies()
+    local function taken(base)
+        for _, job in pairs(copies) do if job.base == base then return true end end
+        for _, extension in ipairs(AUDIO_EXTENSIONS) do
+            local path = OWN_ROOT .. "/" .. base .. "." .. extension
+            if named[string.lower(path)] or file.Exists(path, "DATA") then return true end
+        end
+        return false
     end
-    if file.Exists(path, "DATA") or not file.Rename(staged, path) then
-        remove_own_files(id .. "_new")
-        return done(false, LF("mmd_vmd_npc.own_music.write_failed_fmt", "data/" .. path))
+    -- An id that ends in a dot would make two in a row with its type's, which the game refuses.
+    local stem = string.gsub(id, "%.$", "_")
+    for n = 1, 999 do
+        local base = n == 1 and stem or stem .. "-" .. n
+        if not taken(base) then
+            local job = { name = name, base = base }
+            copies[id] = job
+            file.CreateDir(DATA_ROOT)
+            file.CreateDir(OWN_ROOT)
+            note_copy(job, "-1")
+            save_own_index()
+            return job
+        end
     end
-    set_own(id, { sound = "data/" .. path, name = tostring(name or ""), offset = 0 })
-    done(true, LF("mmd_vmd_npc.own_music.chosen_fmt", tostring(name or "")))
+    return nil
+end
+
+local function drop_copy(id, job)
+    copies[id] = nil
+    for _, extension in ipairs(AUDIO_EXTENSIONS) do delete_unused(job.base .. "." .. extension) end
+    save_own_index()
+end
+
+-- Whether the game plays a file (a path below garrysmod/), from opening it without a sound: done(true), or done(false,
+-- noAudio, why), noAudio when it read the file and found nothing it can play (BASS's errors for that). The first bytes
+-- do not tell: an Ogg Opus file starts as an Ogg Vorbis one, which is the only kind the game plays.
+local NO_AUDIO = { [17] = true, [41] = true, [44] = true }
+local function test_play(path, done)
+    local answered = false
+    local function answer(channel, errorID, errorName)
+        local plays = IsValid(channel)
+        if plays and channel.Stop then channel:Stop() end
+        if answered then return end
+        answered = true
+        done(plays, NO_AUDIO[errorID] == true, tostring(errorName or errorID or "?"))
+    end
+    sound.PlayFile(path, "noplay", answer)
+    -- Should the game never answer, the choice is not held up for good.
+    timer.Simple(10, function() answer() end)
+end
+
+-- A whole copy becomes the motion's own music, with the chosen file's name and a fresh offset, once the game plays it.
+local function finish_copy(id, job, path, done)
+    local name = shown_name(job.name)
+    test_play("data/" .. path, function(plays, noAudio, why)
+        if not plays then
+            drop_copy(id, job)
+            return done(false, noAudio and LF("mmd_vmd_npc.own_music.not_audio_fmt", name)
+                or LF("mmd_vmd_npc.console.failed_play_music_fmt", name, why))
+        end
+        copies[id] = nil
+        note_copy(job, nil)
+        local entry = { sound = "data/" .. path, name = name, offset = 0, size = tostring(file.Size(path, "DATA") or -1) }
+        local ok, err = pcall(set_own, id, entry)
+        if not ok then return done(false, tostring(err)) end
+        done(true, LF("mmd_vmd_npc.own_music.chosen_fmt", name))
+    end)
 end
 
 -- Windows' file dialog through the motion importer's file access (Model Hotloader's native helper, in single player or
@@ -151,9 +324,10 @@ function Music.CanChooseOwn()
     return true
 end
 
--- Asks for an audio file in Windows' dialog and copies it as the motion's own music; done(ok, message) once it is
--- copied or refused.
-function Music.ChooseOwn(motionID, done)
+-- Asks for an audio file in Windows' dialog and copies it as the motion's own music (started(name) as the copy begins);
+-- done(ok, message) once it is chosen or refused, with no message when the player closed the dialog. The earlier choice
+-- stays until the new one is whole.
+function Music.ChooseOwn(motionID, done, started)
     done = done or function() end
     local id = own_id(motionID)
     if not id then return done(false, L("mmd_vmd_npc.error.select_motion")) end
@@ -161,16 +335,19 @@ function Music.ChooseOwn(motionID, done)
     if not can then return done(false, reason) end
     local importer = MMDVMDNPC.Importer
     importer.PickAudio(function(item)
-        file.CreateDir(MMDVMDNPC.DataRoot or "mmd_vmd_npc")
-        file.CreateDir(OWN_ROOT)
-        -- Copied beside the earlier choice first: a read that fails half way leaves that one as it was.
-        local staged = id .. "_new"
-        importer.CopyAudio(item, OWN_ROOT .. "/" .. staged, function(ok, pathOrError, extension)
+        local busy = copies[id] ~= nil
+        local job = not busy and start_copy(id, item.name) or nil
+        if not job then
+            if isfunction(item.Release) then item:Release() end
+            return done(false, busy and L("mmd_vmd_npc.own_music.busy") or LF("mmd_vmd_npc.own_music.write_failed_fmt", "data/" .. OWN_ROOT))
+        end
+        if started then started(item.name) end
+        importer.CopyAudio(item, OWN_ROOT .. "/" .. job.base, function(ok, pathOrError)
             if not ok then
-                remove_own_files(staged)
+                drop_copy(id, job)
                 return done(false, pathOrError)
             end
-            commit_own(id, pathOrError, extension, item.name, done)
+            finish_copy(id, job, pathOrError, done)
         end)
     end, function(message) done(false, message) end)
 end
@@ -181,13 +358,14 @@ function Music.ClearOwn(motionID)
     set_own(id, nil)
 end
 
+-- The offset of the player's music for the motion; false when there is none to set (a file gone from its folder
+-- included), and the offset is the dance's.
 function Music.SetOwnOffset(motionID, offset)
-    local id = own_id(motionID)
-    local entry = id and own_index()[id] or nil
-    if not istable(entry) then return false end
+    local entry = Music.Own(motionID)
+    if not entry then return false end
     entry.offset = math.Clamp(tonumber(offset) or 0, -Music.OwnOffsetLimit, Music.OwnOffsetLimit)
     save_own_index()
-    own_changed(id)
+    own_changed(own_id(motionID))
     return true
 end
 
@@ -198,26 +376,30 @@ function Music.ForMotion(motionID, soundPath, offset)
     return tostring(soundPath or ""), tonumber(offset) or 0, false
 end
 
--- Whether the player chose music for the motion (the list's Music column; no disk check).
+-- Whether the player's music plays for the motion (the list's Music column; only a motion with an entry asks the disk).
 function Music.HasOwn(motionID)
-    local id = own_id(motionID)
-    return id ~= nil and istable(own_index()[id])
+    return Music.Own(motionID) ~= nil
 end
 
 -- ---------------------------------------------------------------------------
 -- The player's music folder (ADR 0449). Garry's Mod gives Lua no file dialog and reads files only inside the game's
 -- folders; it writes only in data/, and only files of a few types, MP3, OGG and WAV among them. So the player puts
 -- their music in garrysmod/data/mmd_vmd_npc/music_import, the window below lists it, and the file they choose is
--- copied, a chunk a frame, as the motion's own music, named after the motion. A name with letters outside ASCII is
--- listed by file.Find but no file function opens it, while sound.PlayFile plays it (measured): such a file plays from
--- the folder, after a test play, and has to stay there.
+-- copied, a chunk a frame, as the motion's own music, named after the motion. A file the folder lists but the file
+-- functions do not reach (in_music_folder above) is played where it is if sound.PlayFile reaches it, which a test play
+-- tells, and then has to stay there; if not, the player is asked to rename it. Tried in the game only on a PC with
+-- Windows' UTF-8 option on, where a Japanese title played; on others the names come in the PC's own code page.
 -- ---------------------------------------------------------------------------
 Music.ImportRoot = IMPORT_ROOT
 -- How the player finds the folder: from the game's own folder, which Steam opens (Manage, Browse local files).
 Music.ImportFolderText = "garrysmod\\data\\" .. (string.gsub(IMPORT_ROOT, "/", "\\"))
 Music.ImportLimit = 256 * 1024 * 1024
 Music.ImportChunk = 4 * 1024 * 1024
-local copies = {}
+-- A file written to this recently may still be growing (a converter's output).
+Music.ImportSettle = 3
+-- Made at the start, so that the player finds the folder also before they open the window.
+file.CreateDir(DATA_ROOT)
+file.CreateDir(IMPORT_ROOT)
 
 -- The type of an audio file from its first bytes, as the motion importer reads it: mp3, ogg, wav or nil.
 local function audio_type(head)
@@ -231,27 +413,6 @@ local function audio_type(head)
     return nil
 end
 Music.AudioType = audio_type
-
-local function listed_type(name)
-    local extension = string.match(string.lower(tostring(name or "")), "%.(%w+)$")
-    if extension == "mp3" or extension == "ogg" or extension == "wav" then return extension end
-    return nil
-end
-
--- Copies no entry names any more (one a channel still held open when the choice changed, one cut short) go at the
--- start, when nothing plays them.
-local function sweep_own_files()
-    local keep = {}
-    for _, entry in pairs(own_index()) do
-        local relative = own_file(entry)
-        if relative then keep[string.lower(relative)] = true end
-    end
-    for _, name in ipairs(file.Find(OWN_ROOT .. "/*", "DATA") or {}) do
-        local relative = OWN_ROOT .. "/" .. name
-        if listed_type(name) and not keep[string.lower(relative)] then file.Delete(relative) end
-    end
-end
-pcall(sweep_own_files)
 
 -- The music folder's MP3, OGG and WAV files by name: { name, size (-1 when the game cannot read it), time } each.
 function Music.ImportList()
@@ -271,89 +432,92 @@ function Music.ImportBusy(motionID)
     return id ~= nil and copies[id] ~= nil
 end
 
--- A music folder file whose name the file functions cannot open plays where it is, once a test play shows it is audio.
+-- Why a file of the music folder could not be opened: its name, when the folder lists it and the game does not find it
+-- by that; else the file (it is gone, or another program holds it).
+local function cannot_open(name)
+    if in_music_folder(name) and not file.Exists(IMPORT_ROOT .. "/" .. name, "DATA") then
+        return LF("mmd_vmd_npc.own_music.rename_fmt", shown_name(name))
+    end
+    return LF("mmd_vmd_npc.own_music.read_failed_fmt", shown_name(name))
+end
+
+-- A music folder file the file functions cannot open plays where it is, once a test play shows that the game plays it.
 local function take_in_place(id, name, done)
+    if not in_music_folder(name) then return done(false, cannot_open(name)) end
     local path = "data/" .. IMPORT_ROOT .. "/" .. name
-    copies[id] = { name = name, inPlace = true }
-    sound.PlayFile(path, "noplay", function(channel)
+    copies[id] = { name = name }
+    test_play(path, function(plays, noAudio)
         copies[id] = nil
-        if not IsValid(channel) then return done(false, LF("mmd_vmd_npc.own_music.not_audio_fmt", name)) end
-        if channel.Stop then channel:Stop() end
-        local ok, err = pcall(set_own, id, { sound = path, name = name, offset = 0 })
+        if not plays then
+            return done(false, noAudio and LF("mmd_vmd_npc.own_music.not_audio_fmt", shown_name(name)) or cannot_open(name))
+        end
+        local ok, err = pcall(set_own, id, { sound = path, name = shown_name(name), offset = 0 })
         if not ok then return done(false, tostring(err)) end
-        done(true, LF("mmd_vmd_npc.own_music.chosen_in_place_fmt", name))
+        done(true, LF("mmd_vmd_npc.own_music.chosen_in_place_fmt", shown_name(name)))
     end)
 end
 
 -- Takes the music folder's file <name> as the motion's own music: copied a chunk a frame so a long file does not hold
--- the game (progress(fraction) as it goes), or played where it is when its name cannot be opened; then done(ok,
+-- the game (progress(fraction) as it goes), or played where it is when the file functions cannot open it; then done(ok,
 -- message). The earlier choice stays until the new one is whole.
 function Music.ImportOwn(motionID, name, done, progress)
     done = done or function() end
     local id = own_id(motionID)
     if not id then return done(false, L("mmd_vmd_npc.error.select_motion")) end
-    name = tostring(name or "")
-    if name == "" or string.find(name, "[/\\:]") or string.find(name, "..", 1, true) or not listed_type(name) then
-        return done(false, LF("mmd_vmd_npc.own_music.read_failed_fmt", name))
-    end
     if copies[id] then return done(false, L("mmd_vmd_npc.own_music.busy")) end
-    local input = file.Open(IMPORT_ROOT .. "/" .. name, "rb", "DATA")
-    if not input then
-        if string.find(name, "[\128-\255]") then return take_in_place(id, name, done) end
-        return done(false, LF("mmd_vmd_npc.own_music.read_failed_fmt", name))
-    end
-    local size = tonumber(input:Size()) or 0
-    if size > Music.ImportLimit then
+    name = tostring(name or "")
+    -- No name leads out of the folder. In an East Asian code page a letter may end in the backslash's byte, which the
+    -- game reads as a folder's; "?" stands for a letter the code page does not have.
+    if not listed_type(name) or string.find(name, "[/\\:?]") then return done(false, cannot_open(name)) end
+    local source = IMPORT_ROOT .. "/" .. name
+    local input = file.Open(source, "rb", "DATA")
+    if not input then return take_in_place(id, name, done) end
+    local size, changed = tonumber(input:Size()) or 0, file.Time(source, "DATA") or 0
+    local function refuse(phrase, about)
         input:Close()
-        return done(false, LF("mmd_vmd_npc.own_music.too_large_fmt", name))
+        return done(false, LF(phrase, about or shown_name(name)))
     end
+    if size > Music.ImportLimit then return refuse("mmd_vmd_npc.own_music.too_large_fmt") end
+    if math.abs(os.time() - changed) < Music.ImportSettle then return refuse("mmd_vmd_npc.own_music.still_writing_fmt") end
     local first = size > 0 and input:Read(math.min(size, Music.ImportChunk)) or ""
     local extension = audio_type(first)
-    if not extension then
-        input:Close()
-        return done(false, LF("mmd_vmd_npc.own_music.not_audio_fmt", name))
-    end
-    file.CreateDir(MMDVMDNPC.DataRoot or "mmd_vmd_npc")
-    file.CreateDir(OWN_ROOT)
-    remove_own_files(id .. "_new")
-    local staged = OWN_ROOT .. "/" .. id .. "_new." .. extension
-    local output = file.Open(staged, "wb", "DATA")
+    if not extension then return refuse("mmd_vmd_npc.own_music.not_audio_fmt") end
+    local job = start_copy(id, name)
+    local path = job and OWN_ROOT .. "/" .. job.base .. "." .. extension
+    local output = path and file.Open(path, "wb", "DATA")
     if not output then
-        input:Close()
-        return done(false, LF("mmd_vmd_npc.own_music.write_failed_fmt", "data/" .. staged))
+        if job then drop_copy(id, job) end
+        return refuse("mmd_vmd_npc.own_music.write_failed_fmt", "data/" .. (path or OWN_ROOT))
     end
-    local job = { name = name, written = 0, size = size }
-    copies[id] = job
-    local function finish(ok, message)
+    local written = 0
+    local function finish(message)
         if input then input:Close() input = nil end
         if output then output:Close() output = nil end
-        copies[id] = nil
-        if ok and (file.Size(staged, "DATA") or -1) ~= size then
-            ok, message = false, LF("mmd_vmd_npc.own_music.write_failed_fmt", "data/" .. staged)
+        if not message and (file.Size(path, "DATA") or -1) ~= size then
+            message = LF("mmd_vmd_npc.own_music.write_failed_fmt", "data/" .. path)
         end
-        if not ok then
-            remove_own_files(id .. "_new")
+        if not message and ((file.Size(source, "DATA") or -1) ~= size or (file.Time(source, "DATA") or 0) ~= changed) then
+            message = LF("mmd_vmd_npc.own_music.still_writing_fmt", shown_name(name))
+        end
+        if message then
+            drop_copy(id, job)
             return done(false, message)
         end
-        local committed, err = pcall(commit_own, id, staged, extension, name, done)
-        if not committed then
-            remove_own_files(id .. "_new")
-            done(false, tostring(err))
-        end
+        finish_copy(id, job, path, done)
     end
     local function write(data)
         output:Write(data)
-        job.written = job.written + #data
-        if progress then progress(job.written / math.max(1, size)) end
+        written = written + #data
+        if progress then progress(written / math.max(1, size)) end
     end
     local function step()
         if not input then return end
-        if job.written >= size then return finish(true) end
-        local read, data = pcall(input.Read, input, math.min(Music.ImportChunk, size - job.written))
+        if written >= size then return finish() end
+        local read, data = pcall(input.Read, input, math.min(Music.ImportChunk, size - written))
         if not read or not isstring(data) or #data == 0 then
-            return finish(false, LF("mmd_vmd_npc.own_music.read_failed_fmt", name))
+            return finish(LF("mmd_vmd_npc.own_music.read_failed_fmt", shown_name(name)))
         end
-        if not pcall(write, data) then return finish(false, LF("mmd_vmd_npc.own_music.write_failed_fmt", "data/" .. staged)) end
+        if not pcall(write, data) then return finish(LF("mmd_vmd_npc.own_music.write_failed_fmt", "data/" .. path)) end
         timer.Simple(0, step)
     end
     write(first)
@@ -369,13 +533,13 @@ end
 
 -- The window of Choose Your Music…: the music folder's files, where the folder is, and Use for This Dance (or Windows'
 -- dialog where the motion importer's file access answers). It lists the folder again while it is open, so files the
--- player adds show up.
+-- player adds show up. Its buttons are off only while a copy for the dance runs, not while Windows' dialog is open.
 function Music.OpenImportWindow(motionID)
     local id = own_id(motionID)
     if not id then return end
     if IsValid(Music.ImportWindow) then Music.ImportWindow:Remove() end
-    -- The folder is made when it is missing, so the player finds it.
-    file.CreateDir(MMDVMDNPC.DataRoot or "mmd_vmd_npc")
+    -- The folder is made again when it is missing, so the player finds it.
+    file.CreateDir(DATA_ROOT)
     file.CreateDir(IMPORT_ROOT)
     local scale = MMDVMDNPC.MenuScale and MMDVMDNPC.MenuScale() or 1
     local function S(value) return math.floor(value * scale + 0.5) end
@@ -414,9 +578,10 @@ function Music.OpenImportWindow(motionID)
     font(folder, "MMDVMDNPCManagerText")
     folder:SetText(Music.ImportFolderText)
     if folder.SetEditable then folder:SetEditable(false) end
+    local say
     copyPath.DoClick = function()
         SetClipboardText(Music.ImportFolderText)
-        notification.AddLegacy(L("mmd_vmd_npc.own_music.path_copied"), NOTIFY_GENERIC, 4)
+        say(L("mmd_vmd_npc.own_music.path_copied"))
     end
 
     local where = vgui.Create("DLabel", frame)
@@ -453,8 +618,13 @@ function Music.OpenImportWindow(motionID)
         browse = button("mmd_vmd_npc.own_music.browse",
             native and L("mmd_vmd_npc.own_music.choose_tip") or LF("mmd_vmd_npc.own_music.unavailable_fmt", nativeWhy))
     end
-    local status = vgui.Create("DLabel", bottom)
-    status:Dock(FILL)
+    -- What a choice is doing, and why a file was refused: above the buttons, on as many lines as it needs (beside them it
+    -- was cut off, and notices are drawn under this window).
+    local status = vgui.Create("DLabel", frame)
+    status:Dock(BOTTOM)
+    status:DockMargin(0, S(6), 0, 0)
+    status:SetWrap(true)
+    status:SetAutoStretchVertical(true)
     font(status, "MMDVMDNPCManagerDetails")
     status:SetText("")
 
@@ -480,7 +650,7 @@ function Music.OpenImportWindow(motionID)
         refresh:SetEnabled(not busy)
         if browse then browse:SetEnabled(native == true and not busy) end
     end
-    local function say(text, failed)
+    function say(text, failed)
         status:SetText(tostring(text or ""))
         status:SetTextColor(failed and Color(255, 120, 100) or Color(220, 225, 230))
     end
@@ -495,8 +665,10 @@ function Music.OpenImportWindow(motionID)
         chosen = nil
         list:Clear()
         for _, f in ipairs(files) do
-            local line = list:AddLine(f.name, size_text(f.size))
+            local line = list:AddLine(shown_name(f.name), size_text(f.size))
             line.MusicFile = f.name
+            -- Sorted by the size itself, not by its text ("30.3 MB" before "626 KB").
+            if line.SetSortValue then line:SetSortValue(2, f.size) end
             if line.Columns then for _, label in ipairs(line.Columns) do font(label, "MMDVMDNPCManagerText") end end
             if f.name == keep then list:SelectItem(line) chosen = f.name end
         end
@@ -508,7 +680,7 @@ function Music.OpenImportWindow(motionID)
         update_buttons()
     end
     local function finished(ok, message)
-        busy = false
+        busy = Music.ImportBusy(id)
         if not IsValid(frame) then
             if message and message ~= "" then notification.AddLegacy(message, ok and NOTIFY_GENERIC or NOTIFY_ERROR, 6) end
             return
@@ -521,14 +693,16 @@ function Music.OpenImportWindow(motionID)
         say(message, true)
         update_buttons()
     end
-    local function take(name)
-        if busy or not name then return end
+    local function copying(name, fraction)
+        if not IsValid(frame) then return end
         busy = true
         update_buttons()
-        say(LF("mmd_vmd_npc.own_music.copying_fmt", name, 0))
-        Music.ImportOwn(id, name, finished, function(fraction)
-            if IsValid(status) then say(LF("mmd_vmd_npc.own_music.copying_fmt", name, math.floor(fraction * 100))) end
-        end)
+        say(LF("mmd_vmd_npc.own_music.copying_fmt", shown_name(name), math.floor(fraction * 100)))
+    end
+    local function take(name)
+        if busy or not name then return end
+        copying(name, 0)
+        Music.ImportOwn(id, name, finished, function(fraction) copying(name, fraction) end)
     end
     list.OnRowSelected = function(_, _, line)
         chosen = line and line.MusicFile or nil
@@ -540,9 +714,8 @@ function Music.OpenImportWindow(motionID)
     if browse then
         browse.DoClick = function()
             if busy then return end
-            busy = true
-            update_buttons()
-            Music.ChooseOwn(id, finished)
+            say("")
+            Music.ChooseOwn(id, finished, function(name) copying(name, 0) end)
         end
     end
     local nextScan = 0
@@ -615,7 +788,13 @@ function Music.BuildOwnControls(parent, opts)
     local function refresh()
         if not IsValid(row) then return end
         local own = motionID and Music.Own(motionID) or nil
-        label:SetText(own and LF("mmd_vmd_npc.own_music.status_own_fmt", tostring(own.name or "")) or L("mmd_vmd_npc.own_music.status_dance"))
+        if own then
+            -- A file played from the music folder has to stay there, which only this line keeps saying.
+            local inPlace = inside(string.sub(own.sound, 6), IMPORT_ROOT)
+            label:SetText(LF(inPlace and "mmd_vmd_npc.own_music.chosen_in_place_fmt" or "mmd_vmd_npc.own_music.status_own_fmt", shown_name(own.name)))
+        else
+            label:SetText(L("mmd_vmd_npc.own_music.status_dance"))
+        end
         choose:SetEnabled(motionID ~= nil)
         clear:SetEnabled(own ~= nil)
         row:InvalidateLayout()
@@ -871,6 +1050,7 @@ local function keep_in_place(state, channel, now, gamePaused, longFrame)
         state.waitingStart = nil
         seek(state, channel, expected)
         channel:Play()
+        state.playedOnce = true
         return
     end
     if channelState ~= GMOD_CHANNEL_PLAYING or not channel.GetTime or longFrame then return end
@@ -982,13 +1162,16 @@ end
 Music.PlaySynced = play_synced_audio
 
 -- After a choice or Use the Dance's Music: the dances of the motion now playing take the music this player now has
--- for it, where the dance is (paused if the dance is).
+-- for it, where the dance is (paused if the dance is). Also when their song has ended, or never opened.
 refresh_playing = function(id)
     local switch = {}
     for token, state in pairs(MMDVMDNPC.AudioChannels or {}) do
         if state.danceSound ~= nil and own_id(state.motionID) == id then
-            local soundPath = Music.ForMotion(id, state.danceSound, state.danceOffset)
-            if tostring(soundPath or "") ~= tostring(state.soundPath or "") then switch[#switch + 1] = { token, state } end
+            local soundPath, _, own = Music.ForMotion(id, state.danceSound, state.danceOffset)
+            -- The player's music counts as changed whatever its path: the same file may have been chosen anew.
+            if own or state.own or tostring(soundPath or "") ~= tostring(state.soundPath or "") then
+                switch[#switch + 1] = { token, state }
+            end
         end
     end
     for _, item in ipairs(switch) do
@@ -1102,8 +1285,14 @@ local function follow()
             -- channel deliberately held back because the playback was paused
             -- before the file finished loading must not be reaped, or the
             -- later resume finds nothing and the music never plays.
-            if state.playedOnce and not state.paused then
-                stop_audio_channel(token)
+            if state.waitingStart then
+                -- Paused until after its song was due and resumed before: its first play is still ahead.
+                keep_in_place(state, channel, now, gamePaused, longFrame)
+            elseif state.playedOnce and not state.paused then
+                -- The song is over, the dance may not be: its record stays until the dance ends (the server's stop),
+                -- so that music the player chooses meanwhile plays.
+                if channel.Stop then channel:Stop() end
+                state.channel = nil
             end
         elseif channel then
             if state.omni then
