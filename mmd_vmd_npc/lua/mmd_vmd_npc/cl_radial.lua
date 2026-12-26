@@ -169,6 +169,7 @@ function PANEL:Init()
     self:SetMouseInputEnabled(true)
     self:SetAlpha(0)
     self:AlphaTo(255, 0.1)
+    self.OpenedAt = RealTime()
 
     self.Page = 0
     self.SelectedSlot = 0
@@ -230,6 +231,18 @@ function PANEL:Init()
             self:RebuildMotions()
         end
     end)
+end
+
+-- After a short press of the key the wheel stays open for the mouse, until a click or the key again (-mmd_wheel below).
+function PANEL:KeepOpen()
+    self.Stay = true
+    self.StayLines = WrapText(WL("mmd_vmd_npc.radial.stay_hint", "Click a dance to play it. Press the key again to close."),
+        "DermaDefaultBold", self.InnerRadius * 1.5)
+end
+
+function PANEL:Think()
+    -- The wheel takes no keys, so Esc opens the game's menu: a wheel kept open goes with it.
+    if self.Stay and gui.IsGameUIVisible() then self:CloseMenu() end
 end
 
 function PANEL:OnRemove()
@@ -397,6 +410,7 @@ function PANEL:Paint(w, h)
     local combo = self.CategoryCombo
     local comboBusy = IsValid(combo)
         and ((combo.IsMenuOpen and combo:IsMenuOpen()) or combo:IsHovered())
+    self.ComboBusy = comboBusy
 
     local step = 360 / SLOTS_PER_PAGE
     self.SelectedSlot = 0
@@ -477,10 +491,23 @@ function PANEL:Paint(w, h)
         draw.SimpleText(emptyText, "DermaDefault", cx, cy, Color(180, 180, 180), 1, 1)
     end
 
+    -- Kept open by a short press: how to go on, under the page lines or an empty category's line.
+    if self.Stay then
+        local y = cy
+        if self.PageCount > 1 then
+            y = cy + 32
+        elseif #(self.Motions or {}) == 0 and (self.CategoryFilter or "") ~= "" then
+            y = cy + 20
+        end
+        for i, line in ipairs(self.StayLines or {}) do
+            draw.SimpleTextOutlined(line, "DermaDefaultBold", cx, y + (i - 1) * 16, Color(255, 255, 255), 1, 1, 1, Color(0, 0, 0, 220))
+        end
+    end
+
     -- Hovering a favorite whose motion file is gone: say so and how to fix it.
     if self.SelectedSlot > 1 and self.SlotMissing and self.SlotMissing[self.SelectedSlot] then
         draw.SimpleText(WL("mmd_vmd_npc.radial.missing_hint", "Motion file is missing — right-click to remove it from the wheel"),
-            "DermaDefaultBold", cx, cy + (self.PageCount > 1 and 32 or 0), Color(255, 150, 150), 1, 1)
+            "DermaDefaultBold", cx, cy + (self.Stay and -34 or self.PageCount > 1 and 32 or 0), Color(255, 150, 150), 1, 1)
     end
 
     -- Follow toggle
@@ -541,6 +568,8 @@ function PANEL:OnMousePressed(mouseCode)
             self:ToggleCameraFollow()
         elseif self.SelectedSlot > 0 then
             self:ExecuteSelection(self.SelectedSlot)
+        elseif self.Stay and not self.ComboBusy then
+            self:CloseMenu() -- a click beside the ring
         end
     elseif mouseCode == MOUSE_RIGHT and self.SelectedSlot > 1 then
         -- Right-click removes the hovered dance from the FAVORITES view (the
@@ -630,7 +659,17 @@ vgui.Register("MMD_RadialMenu", PANEL, "EditablePanel")
 
 local radialMenuInstance = nil
 
+-- The wheel's own way is to hold the key, point and release. A press shorter than this with nothing pointed at is a player
+-- who presses the key once and expects a menu. Closing at that key-up showed the wheel for 0.19 s, still fading in: the key
+-- seemed to do nothing (a player's report of 2026-12-25). The wheel then stays open for the mouse.
+local SHORT_PRESS = 0.3
+
 concommand.Add("+mmd_wheel", function()
+    -- The key again closes a wheel that a short press kept open.
+    if IsValid(radialMenuInstance) and radialMenuInstance.Stay and not radialMenuInstance.Closed then
+        radialMenuInstance:CloseMenu()
+        return
+    end
     -- Always openable: the Stop button and the 9 fixed slots are useful even
     -- with no motions on the wheel yet.
     if IsValid(radialMenuInstance) then radialMenuInstance:Remove() end
@@ -643,6 +682,8 @@ concommand.Add("-mmd_wheel", function()
             and (RealTime() - radialMenuInstance.LastRemovalTime) < 0.6
         if radialMenuInstance.SelectedSlot and radialMenuInstance.SelectedSlot > 0 and not recentRemoval then
             radialMenuInstance:ExecuteSelection(radialMenuInstance.SelectedSlot)
+        elseif not recentRemoval and RealTime() - radialMenuInstance.OpenedAt < SHORT_PRESS then
+            radialMenuInstance:KeepOpen()
         else
             radialMenuInstance:CloseMenu()
         end
